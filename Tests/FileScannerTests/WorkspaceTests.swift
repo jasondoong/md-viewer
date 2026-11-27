@@ -219,4 +219,21 @@ final class WorkspaceTests: XCTestCase {
         XCTFail("FSEvents did not reload the selected file and tree")
     }
 
+    @MainActor
+    func testAtomicWriteJSON() throws {
+        // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
+        // write leaves exactly the given bytes at the destination.
+        let target = root.appendingPathComponent("a.json")
+        try Workspace.writeJSONData(Data(#"{"a":1}"#.utf8), to: target)
+        XCTAssertEqual(try Data(contentsOf: target), Data(#"{"a":1}"#.utf8))
+
+        // When the destination is a directory the write must fail and leave no
+        // half-written artifact behind (the atomic temp file is cleaned up).
+        let dir = root.appendingPathComponent("partial-check")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let before = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertThrowsError(try Workspace.writeJSONData(Data(#"{"a":2}"#.utf8), to: dir))
+        XCTAssertEqual(before, try FileManager.default.contentsOfDirectory(atPath: dir.path))
+    }
+
 }

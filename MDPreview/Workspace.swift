@@ -550,6 +550,15 @@ final class Workspace {
 
     // MARK: - Helpers
 
+    /// Atomic write seam for JSON saves (file document and pasted document). Writes the
+    /// data to the destination via a temporary file in the same directory, renamed into
+    /// place, so a failed write never leaves a half-written file at the destination.
+    /// Note: `.atomic` guarantees "not a partial file" on failure, not crash durability
+    /// (no fsync); that is out of scope here.
+    static func writeJSONData(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: [.atomic])
+    }
+
     private func isDirectory(_ url: URL) -> Bool {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
