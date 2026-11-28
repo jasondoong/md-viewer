@@ -38,6 +38,11 @@ struct MarkdownWebView: NSViewRepresentable {
     /// Positional args: (request ID, document ID, ok, text, error).
     var onJSONSaveResult: ((String?, String?, Bool, String?, String?) -> Void) = { _, _, _, _, _ in }
     var onJSONSaveRequested: ((String?) -> Void) = { _ in }
+    /// Requested by the live editor's Cancel button: native leaves edit mode for
+    /// the given document and replies with an `editing:false` command that tears
+    /// the editor down and restores the tree. Default no-op so the synthesized
+    /// memberwise init stays usable for hosts/tests that don't wire the bridge.
+    var onJSONEditCancel: ((String?) -> Void) = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -261,10 +266,12 @@ struct MarkdownWebView: NSViewRepresentable {
                       let url = URL(string: string) else { return }
                 parent.onLinkClicked(url)
             case "jsonEditor":
-                // The live JSON editor reports two message kinds over one channel:
+                // The live JSON editor reports through this channel:
                 //   { kind:"state", documentID, dirty, valid, error }  (throttled on change)
-                //   { kind:"saveRequest", documentID }                (toolbar)
+                //   { kind:"saveRequest", documentID }                (toolbar Save)
                 //   { kind:"save", requestID, documentID, ok, text?, error? }
+                //   { kind:"cancel", documentID }                     (toolbar Cancel —
+                //     native leaves edit mode and replies with setJSONEdit(false))
                 // A host without the handler simply never sends these (no-op by design).
                 guard let dict = message.body as? [String: Any] else { return }
                 let kind = dict["kind"] as? String ?? "state"
@@ -276,6 +283,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     parent.onJSONSaveResult(dict["requestID"] as? String, payloadID, ok, text, error)
                 } else if kind == "saveRequest" {
                     parent.onJSONSaveRequested(payloadID)
+                } else if kind == "cancel" {
+                    parent.onJSONEditCancel(payloadID)
                 } else {
                     let dirty = (dict["dirty"] as? Bool) ?? false
                     let valid = (dict["valid"] as? Bool) ?? true

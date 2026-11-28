@@ -147,6 +147,8 @@ struct DetailView: View {
                     workspace.handleJSONSaveResult(requestID: requestID, documentID: docID, ok: ok, text: text, error: error)
                 }, onJSONSaveRequested: { docID in
                     if docID == workspace.documentID?.payloadString { workspace.requestJSONSave() }
+                }, onJSONEditCancel: { docID in
+                    if docID == workspace.documentID?.payloadString { workspace.requestJSONEditCancel() }
                 }
             )
         } else if workspace.rootURL == nil {
@@ -202,6 +204,8 @@ struct DetailView: View {
                         workspace.handleJSONSaveResult(requestID: requestID, documentID: docID, ok: ok, text: text, error: error)
                     }, onJSONSaveRequested: { docID in
                         if docID == workspace.documentID?.payloadString { workspace.requestJSONSave() }
+                    }, onJSONEditCancel: { docID in
+                        if docID == workspace.documentID?.payloadString { workspace.requestJSONEditCancel() }
                     }
                 )
             }

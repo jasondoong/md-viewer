@@ -209,6 +209,56 @@ final class MDPreviewUITests: XCTestCase {
         XCTAssertFalse(saveItem.isEnabled, "Save must be disabled for an invalid draft")
     }
 
+    func testJSONEditCancelRestoresTree() throws {
+        // Regression: the web editor's Cancel button must leave edit mode on the
+        // native side too. Before the fix it only tore the editor down locally,
+        // leaving native in edit mode with a blank preview (the tree was never
+        // re-rendered and the JSON menu stayed on the "Save JSON… / Cancel
+        // Editing" branch). Now the click posts {kind:"cancel"} and native
+        // replies with an `editing:false` command that restores the tree.
+        let originalInput = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        let asciiInput = TISCopyCurrentASCIICapableKeyboardInputSource().takeRetainedValue()
+        XCTAssertEqual(TISSelectInputSource(asciiInput), noErr)
+        defer { TISSelectInputSource(originalInput) }
+        let root = try makeFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "{\"a\":1,\"nested\":{\"b\":2}}".write(to: root.appendingPathComponent("data.json"), atomically: true, encoding: .utf8)
+        let app = launch(in: root)
+        defer { app.terminate() }
+
+        let preview = app.webViews.firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        let jsonMenuBarItem = app.menuBarItems["JSON"]
+        XCTAssertTrue(jsonMenuBarItem.waitForExistence(timeout: 10))
+        let jsonItems = jsonMenuBarItem.menuItems
+
+        // Enter edit mode through the menu and wait for the web editor toolbar.
+        jsonMenuBarItem.click()
+        let editItem = jsonItems["Edit JSON"]
+        XCTAssertTrue(editItem.waitForExistence(timeout: 5))
+        editItem.click() // executes "Edit JSON"; the menu closes automatically
+        let webSave = app.webViews.buttons["Save JSON"]
+        XCTAssertTrue(webSave.waitForExistence(timeout: 10))
+        let webCancel = app.webViews.buttons["Cancel editing"]
+        XCTAssertTrue(webCancel.waitForExistence(timeout: 10))
+
+        // Cancel from the web editor's own button.
+        webCancel.click()
+        XCTAssertTrue(eventually({ !webSave.exists }), "the web editor is torn down after cancel")
+
+        // The tree must be restored (not a blank preview).
+        let expandAll = app.webViews.buttons["Expand all"]
+        XCTAssertTrue(expandAll.waitForExistence(timeout: 10), "the JSON tree is restored after cancel")
+
+        // Native must be out of edit mode: the menu is back on the "Edit JSON"
+        // branch — no "Save JSON…" / "Cancel Editing" items.
+        jsonMenuBarItem.click()
+        XCTAssertTrue(editItem.waitForExistence(timeout: 5))
+        XCTAssertFalse(jsonItems["Save JSON…"].exists, "menu must be out of the editing branch after cancel")
+        XCTAssertFalse(jsonItems["Cancel Editing"].exists, "menu must be out of the editing branch after cancel")
+        app.typeKey(.escape, modifierFlags: [])
+    }
+
     private func focusJSONEditor(app: XCUIApplication, preview: XCUIElement) {
         // The editor textarea (aria-label "JSON source editor") may be exposed as a
         // text field; otherwise a center click on the web view still lands in the

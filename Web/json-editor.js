@@ -129,7 +129,16 @@
     cancelBtn.textContent = "Cancel";
     cancelBtn.setAttribute("title", "Cancel editing and discard changes");
     cancelBtn.setAttribute("aria-label", "Cancel editing");
-    cancelBtn.addEventListener("click", function () { MDPJSONEditor.exit(); });
+    cancelBtn.addEventListener("click", function () {
+      // Cancel is a REQUEST to native: native leaves edit mode and replies
+      // with setJSONEdit(false), which tears this editor down and restores the
+      // read-only tree. Tearing down locally without that reply left native
+      // stuck in edit mode with a blank preview. On a host without the
+      // jsonEditor handler (e.g. the Windows host) the post is dropped and
+      // the editor stays open — consistent with Save, which needs it too.
+      if (!active) return;
+      postNative({ kind: "cancel", documentID: active.documentID });
+    });
     var statusEl = makeEl(doc, "div", "json-editor-status");
     statusEl.setAttribute("role", "status");
     toolbar.appendChild(saveBtn);

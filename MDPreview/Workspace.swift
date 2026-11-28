@@ -536,9 +536,10 @@ final class Workspace {
         guard !cancelled, let url else {
             // The user cancelled: reset the editing state the same way a document
             // switch does, so the menu does not stay in "editing/dirty" with no save in
-            // flight. Only the native state is reset here; reclaiming the web editor is
-            // a separate step. The cancellation notice replaces the reset's nil notice.
+            // flight. The `editing:false` command also reclaims the web editor and
+            // restores the tree, mirroring an explicit cancel.
             endJSONEditing()
+            jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
             jsonSaveNotice = "未儲存（已取消）。"
             return
         }

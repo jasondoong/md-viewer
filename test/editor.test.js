@@ -1356,6 +1356,55 @@ section("B11. save-success exit clears the store via exit; clear() is uncalled (
   delete globalThis.window.webkit;
 }
 
+// B12. Cancel button, handler-less host: clicking Cancel must not throw (the
+// post is dropped). The editor stays mounted — only a native reply
+// (setJSONEdit(false)) tears it down, so a silent post never blanks the preview.
+section("B12. no window.webkit: cancel click never throws and leaves the editor mounted");
+{
+  delete globalThis.window.webkit;
+  const host = new MockElement("div");
+  MDPJSONEditor.enter(host, { documentID: "b12", source: '{"a":1}' });
+  const cancel = host.querySelector(".json-editor-cancel");
+  assert(cancel != null, "host contains .json-editor-cancel");
+  let threw = null;
+  try { cancel.click(); } catch (e) { threw = e; }
+  assert(threw === null, "cancel click does not throw on a handler-less host (got: " + threw + ")");
+  assert(host.querySelector(".json-editor-textarea") != null,
+    "editor stays mounted after a dropped cancel post (teardown comes from native's setJSONEdit(false))");
+  MDPJSONEditor.exit();
+}
+
+// B13. Cancel button, wired host: clicking Cancel posts {kind:"cancel",
+// documentID} to native and does NOT tear the editor down locally. The
+// teardown happens when native replies (setJSONEdit(false) → exit() + tree
+// restore). Destroying locally without the reply left native stuck in edit
+// mode with a blank preview.
+section("B13. cancel click posts {kind:'cancel'} and keeps the editor until native replies");
+{
+  const messages = [];
+  globalThis.window.webkit = {
+    messageHandlers: {
+      jsonEditor: { postMessage: (msg) => { messages.push(msg); } },
+    },
+  };
+  const host = new MockElement("div");
+  MDPJSONEditor.enter(host, { documentID: "b13", source: '{"a":1}' });
+  const before = messages.length;
+  host.querySelector(".json-editor-cancel").click();
+  const cancel = messages.length > before ? messages[messages.length - 1] : null;
+  assert(cancel != null && cancel.kind === "cancel",
+    "cancel click posts a cancel message (got: " + JSON.stringify(cancel) + ")");
+  assert(cancel != null && cancel.documentID === "b13",
+    "cancel carries the editor's documentID (got: " + JSON.stringify(cancel && cancel.documentID) + ")");
+  assert(host.querySelector(".json-editor-textarea") != null,
+    "editor stays mounted after the cancel request (native replies with setJSONEdit(false))");
+  // Simulate the native reply: setJSONEdit(false) exits and re-renders the tree.
+  MDPJSONEditor.exit();
+  assert(host.querySelector(".json-editor-textarea") == null,
+    "the native reply tears the editor down");
+  delete globalThis.window.webkit;
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);
