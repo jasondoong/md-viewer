@@ -276,6 +276,64 @@ section("B1. enter seeds textarea value with source and provides save/cancel but
   MDPJSONEditor.exit();
 }
 
+// B2. Typing updates dirty/valid and posts {kind:"state"} to the native
+// `jsonEditor` handler. The report is throttled to one per animation frame, so
+// the message arrives only after rAF is drained (mocked window.webkit handler).
+section("B2. input updates dirty/valid and posts state via webkit jsonEditor handler after rAF drain");
+{
+  const messages = [];
+  globalThis.window.webkit = {
+    messageHandlers: {
+      jsonEditor: { postMessage: (msg) => { messages.push(msg); } },
+    },
+  };
+
+  const host = new MockElement("div");
+  const ctrl = MDPJSONEditor.enter(host, { documentID: "b2", source: '{"a":1}' });
+  assert(ctrl != null, "enter returns a controller");
+  const ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null, "host contains .json-editor-textarea");
+
+  // enter reports its initial state synchronously: valid, not dirty.
+  let last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.valid === true && last.dirty === false,
+    "enter posts initial state {kind:state, dirty:false, valid:true} (got: " + JSON.stringify(last) + ")");
+  const afterEnter = messages.length;
+
+  // Make a valid change and fire `input`.
+  ta.value = '{"a":2}';
+  ta.dispatchEvent("input");
+
+  // Throttled to rAF: the input handler itself must not post synchronously.
+  assert(messages.length === afterEnter,
+    "input alone posts nothing (report is throttled to an animation frame)");
+
+  drainFrames();
+
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state",
+    "after draining rAF, a state message was posted (got: " + JSON.stringify(last) + ")");
+  assert(last != null && last.dirty === true,
+    "state.dirty is true after a change (got: " + JSON.stringify(last && last.dirty) + ")");
+  assert(last != null && last.valid === true,
+    "state.valid is true for valid JSON (got: " + JSON.stringify(last && last.valid) + ")");
+  assert(last != null && last.documentID === "b2",
+    "state carries the editor's documentID (got: " + JSON.stringify(last && last.documentID) + ")");
+  assert(last != null && last.length === ta.value.length,
+    "state.length matches the textarea value (got: " + JSON.stringify(last && last.length) + ")");
+
+  // Reverting to the source flips dirty back to false.
+  ta.value = '{"a":1}';
+  ta.dispatchEvent("input");
+  drainFrames();
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.dirty === false && last.valid === true,
+    "dirty flips back to false when the value returns to the source (got: " + JSON.stringify(last) + ")");
+
+  MDPJSONEditor.exit();
+  delete globalThis.window.webkit;
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);

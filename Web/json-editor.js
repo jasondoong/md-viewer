@@ -170,13 +170,16 @@
   }
 
   // Throttled (one report per animation frame) state update to native.
+  // Resolve rAF like json-tree.js: window first, then the bare global, with a
+  // setTimeout fallback so a host without either still reports.
   function onChange() {
     if (!active || !active.alive) return;
     var ed = active;
     if (ed.frameId != null) return;
-    ed.frameId = (typeof requestAnimationFrame === "function")
-      ? requestAnimationFrame(function () { ed.frameId = null; refresh(ed, false); })
-      : setTimeout(function () { ed.frameId = null; refresh(ed, false); }, 0);
+    var raf = (typeof window !== "undefined" && window.requestAnimationFrame)
+      || (typeof requestAnimationFrame !== "undefined" ? requestAnimationFrame : null);
+    var tick = function () { ed.frameId = null; refresh(ed, false); };
+    ed.frameId = raf ? raf(tick) : setTimeout(tick, 0);
   }
 
   // Recompute validity/dirtiness, update the toolbar, and report to native.
@@ -217,8 +220,9 @@
     var ed = active;
     ed.alive = false;
     if (ed.frameId != null) {
-      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(ed.frameId);
-      else clearTimeout(ed.frameId);
+      var caf = (typeof window !== "undefined" && window.cancelAnimationFrame)
+        || (typeof cancelAnimationFrame !== "undefined" ? cancelAnimationFrame : null);
+      if (caf) caf(ed.frameId); else clearTimeout(ed.frameId);
       ed.frameId = null;
     }
     if (ed.host && ed.host._activeEditor === ed) ed.host._activeEditor = null;
