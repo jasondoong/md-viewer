@@ -256,6 +256,26 @@ section("A2. enter injects .json-editor-textarea and .json-editor-save");
   assert(save != null, "host contains .json-editor-save");
 }
 
+// B1. enter seeds the textarea with `source` verbatim and provides Save/Cancel.
+section("B1. enter seeds textarea value with source and provides save/cancel buttons");
+{
+  const host = new MockElement("div");
+  const ctrl = MDPJSONEditor.enter(host, { documentID: "d1", source: '{"a":1}' });
+  assert(ctrl != null, "enter returns a controller");
+
+  const ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null, "host contains .json-editor-textarea");
+  assert(ta != null && ta.value === '{"a":1}',
+    "textarea value equals the source verbatim (got: " + JSON.stringify(ta && ta.value) + ")");
+
+  const save = host.querySelector(".json-editor-save");
+  assert(save != null, "host contains .json-editor-save button");
+  const cancel = host.querySelector(".json-editor-cancel");
+  assert(cancel != null, "host contains .json-editor-cancel button");
+
+  MDPJSONEditor.exit();
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);
