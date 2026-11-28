@@ -592,6 +592,62 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testJSONSaveFileHappyPathWritesReloadsAndLeavesEditing() async throws {
+        // C10: file save happy path — selecting a JSON file, editing it, and saving
+        // atomically writes the new bytes to the original file, reloads the document
+        // content from disk, leaves edit mode with a success notice, and advances the
+        // render version so the web layer re-renders the saved content.
+        let original = "{\"a\":1}"
+        let saved = "{\"a\":2}"
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and report dirty+valid state, as the web editor would; the
+        // render version before the save is captured so its increment is measurable.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        let versionBefore = workspace.renderVersion
+
+        // The save request is emitted (editing+dirty+valid guard passes) and the web
+        // layer's validation reports the full text back for the native write.
+        workspace.requestJSONSave()
+        XCTAssertNotNil(workspace.jsonSaveCommand)
+        workspace.handleJSONSaveResult(ok: true, text: saved, error: nil)
+
+        // Atomic write: the original file now holds exactly the saved bytes.
+        XCTAssertEqual(try Data(contentsOf: doc), Data(saved.utf8))
+
+        // Document reloaded from disk: in-memory content matches the saved text and
+        // no load error is reported.
+        XCTAssertEqual(workspace.markdown, saved)
+        XCTAssertNil(workspace.loadError)
+
+        // Edit mode left: state reset, no pending save, and the success notice names
+        // the file.
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonSaveCommand)
+        XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
+
+        // Render version advanced exactly once for the reload, and the emitted exit
+        // command is gated on the same document with the new version so the web
+        // layer cannot act on a stale document.
+        XCTAssertEqual(workspace.renderVersion, versionBefore + 1)
+        XCTAssertEqual(workspace.jsonEditCommand?.editing, false)
+        XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, workspace.renderVersion)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
