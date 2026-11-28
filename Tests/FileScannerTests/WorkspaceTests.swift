@@ -552,6 +552,46 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testJSONSaveResultFailureShowsNoticeKeepsEditingAndDoesNotWrite() async throws {
+        // C9: a failed save result (the web editor's validation rejected the text,
+        // e.g. invalid JSON) surfaces an unable-to-save notice carrying the error,
+        // retains the editing session (the user can fix the JSON and retry), and
+        // writes nothing — the original file's bytes on disk stay unchanged.
+        let original = "{\"a\":1}"
+        let doc = try write("data.json", original)
+        let originalBytes = try Data(contentsOf: doc)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and simulate the web editor reporting in-progress
+        // (dirty) changes, so a save failure would normally be visible.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // A failed save: an unable-to-save notice with the reported error is shown.
+        workspace.handleJSONSaveResult(ok: false, text: nil, error: "x")
+        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：x")
+
+        // Editing is retained: the editor stays open with its dirty state intact
+        // so the user can fix the JSON and retry the save.
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+
+        // No write happened: the original file's bytes are unchanged, and no save
+        // command was emitted or left pending.
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+        XCTAssertNil(workspace.jsonSaveCommand)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
