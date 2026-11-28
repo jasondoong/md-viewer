@@ -497,6 +497,61 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testJSONEditorStateAppliesOnlyToCurrentDocumentID() async throws {
+        // C8: a state report from the web editor is applied only when its
+        // documentID matches the current document, so a stale async report
+        // (delivered after the selection changed) cannot move the dirty/valid
+        // state that enables "Save JSON…".
+        let a = try write("a.json", "{\"a\":1}")
+        let b = try write("b.json", "{\"b\":2}")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Current document is A, in edit mode.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .json)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+
+        // A stale report for another document (B) must not change A's state.
+        let bID = Workspace.DocumentID.file(path: b.standardizedFileURL.path).payloadString
+        XCTAssertNotEqual(bID, aID)
+        workspace.handleJSONEditorState(documentID: bID, dirty: true, valid: false, error: "stale B")
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+
+        // A report with no identity is ignored as well.
+        workspace.handleJSONEditorState(documentID: nil, dirty: true, valid: false, error: "no id")
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+
+        // A's own reports are applied (dirty + valid, then invalid with error).
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: false, error: "expected value")
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertFalse(workspace.jsonEditValid)
+        XCTAssertEqual(workspace.jsonEditorError, "expected value")
+
+        // After switching to B, a late report for A must not change B's dirty/valid
+        // either (the stale async report the gate exists to stop).
+        workspace.select(b)
+        XCTAssertEqual(workspace.documentID?.payloadString, bID)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: false, error: "late A")
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
