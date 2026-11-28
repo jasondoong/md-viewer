@@ -1529,6 +1529,101 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
     }
 
+    @MainActor
+    func testForgedOKResultCannotOverwriteWithInvalidOrOversizedText() async throws {
+        // Security fix (part 1): a save result reaching native must be treated as
+        // untrusted. A forged ok:true result — invalid JSON text, or valid JSON
+        // beyond the editor text limit — must be rejected BEFORE any write:
+        // the original file's bytes stay exactly as they were, a notice is shown,
+        // and the editing session is preserved so the user can retry. Conversely,
+        // text the editor legitimately accepts must still save: the web editor's
+        // JSON.parse-based validation accepts scalar fragments, so the native
+        // re-validation must use fragment-allowing parsing.
+        let original = "{\"a\":1}"
+        let doc = try write("data.json", original)
+        let originalBytes = try Data(contentsOf: doc)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and report dirty+valid state, as the web editor would
+        // for a good draft, so the forged results below plausibly follow a
+        // legitimate save request.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        let baseline = workspace.jsonEditBaseline
+        XCTAssertNotNil(baseline)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        let versionBefore = workspace.renderVersion
+
+        workspace.requestJSONSave()
+        let pendingSave = workspace.jsonSaveCommand
+        XCTAssertNotNil(pendingSave)
+
+        // A write seam that fails if any write is attempted: the rejections below
+        // must happen before any write, so it must never be used.
+        let writer = FailingJSONWriter(error: DeterministicWriteError())
+        workspace.jsonWriter = writer
+
+        // Forged result 1: ok:true with text that is NOT valid JSON.
+        workspace.handleJSONSaveResult(ok: true, text: "{not json", error: nil)
+        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：內容不是有效的 JSON。")
+        XCTAssertEqual(writer.attempts, 0)
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+        // The editing session is preserved (the user can retry) and the pending
+        // save command is neither cleared nor re-emitted.
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertEqual(workspace.jsonEditBaseline, baseline)
+        XCTAssertEqual(workspace.jsonSaveCommand, pendingSave)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+
+        // Forged result 2: ok:true with VALID JSON (a top-level string fragment)
+        // one byte beyond the editor text limit.
+        let oversized = "\"" + String(repeating: "1", count: Workspace.editorTextLimit - 1) + "\""
+        XCTAssertEqual(oversized.utf8.count, Workspace.editorTextLimit + 1)
+        // Premise: it is valid JSON, so only the size may reject it.
+        XCTAssertNoThrow(try JSONSerialization.jsonObject(with: Data(oversized.utf8), options: [.fragmentsAllowed]))
+        workspace.handleJSONSaveResult(ok: true, text: oversized, error: nil)
+        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：內容過大（\(oversized.utf8.count) 位元組），未儲存。")
+        XCTAssertEqual(writer.attempts, 0)
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertEqual(workspace.jsonEditBaseline, baseline)
+        XCTAssertEqual(workspace.jsonSaveCommand, pendingSave)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+
+        // Legitimate saves still work: scalar fragments are accepted by the web
+        // editor, so the fragment-allowing validation must not refuse them.
+        workspace.jsonWriter = nil
+        workspace.handleJSONSaveResult(ok: true, text: "42", error: nil)
+        XCTAssertEqual(try Data(contentsOf: doc), Data("42".utf8))
+        XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertEqual(workspace.markdown, "42")
+
+        // A string fragment, on a re-entered edit session, is accepted too.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        workspace.requestJSONSave()
+        XCTAssertNotNil(workspace.jsonSaveCommand)
+        workspace.handleJSONSaveResult(ok: true, text: #""hello""#, error: nil)
+        XCTAssertEqual(try Data(contentsOf: doc), Data(#""hello""#.utf8))
+        XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
+        XCTAssertEqual(workspace.markdown, #""hello""#)
+    }
+
 }
 
 /// A deterministic error with a locale-independent message, so the save-failure

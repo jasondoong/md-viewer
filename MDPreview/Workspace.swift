@@ -330,13 +330,33 @@ final class Workspace {
         saveJSON(text: text)
     }
 
-    /// Write validated edited JSON. For a file document the write is confined to the
-    /// exact resolved path that was read (the same symlink-resolved, within-root check
-    /// the read path uses), so it never escapes the opened folder. A pasted document
-    /// has no file location, so it is written only to a user-chosen path and never
-    /// auto-persisted or added to recents. Both branches are atomic.
+    /// Write validated edited JSON. The bridge result's text is re-validated here
+    /// before any write (treated as untrusted, see below). For a file document the
+    /// write is confined to the exact resolved path that was read (the same
+    /// symlink-resolved, within-root check the read path uses), so it never escapes
+    /// the opened folder. A pasted document has no file location, so it is written
+    /// only to a user-chosen path and never auto-persisted or added to recents.
+    /// Both branches are atomic.
     private func saveJSON(text: String) {
         let data = Data(text.utf8)
+        // Native re-validation of the bridge result (security fix, part 1): the web
+        // editor validates before posting, but a forged or stale ok:true result must
+        // not be able to write text the editor could not have produced. Reject before
+        // any write — (1) text beyond the editor text limit, and (2) text that is not
+        // valid JSON — showing a notice and preserving the editing session (dirty/
+        // valid state, baseline, and the pending save command) so the user can retry,
+        // exactly like a failed save result. The web editor's own validation accepts
+        // scalar fragments (JSON.parse of a lone value succeeds), so this check must
+        // use fragment-allowing parsing or legitimate fragment saves would be
+        // refused here. Size is checked first so an oversized payload is never parsed.
+        guard data.count <= Self.editorTextLimit else {
+            jsonSaveNotice = "無法儲存：內容過大（\(data.count) 位元組），未儲存。"
+            return
+        }
+        guard (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil else {
+            jsonSaveNotice = "無法儲存：內容不是有效的 JSON。"
+            return
+        }
         if isPastedSelected {
             writePastedJSON(data: data, text: text)
             return
