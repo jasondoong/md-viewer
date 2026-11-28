@@ -196,6 +196,9 @@ final class WorkspaceTests: XCTestCase {
         try await waitForScan(workspace)
         workspace.select(large)
         XCTAssertEqual(workspace.jsonSizeLimitExceeded?.actualSize, FileScanner.jsonSizeLimit + 1)
+        // C3: the read was refused (jsonSizeLimitExceeded set, content not loaded), so
+        // the document is never offered for editing.
+        XCTAssertFalse(workspace.canEditJSON)
         XCTAssertTrue(workspace.markdown.isEmpty)
         XCTAssertNotNil(workspace.loadError)
         workspace.select(link)
