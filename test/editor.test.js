@@ -441,6 +441,31 @@ section("B4. requestSave: valid → save ok:true + full text; invalid → save o
   delete globalThis.window.webkit;
 }
 
+// B5. requestSave with no active editor is a no-op: it must not post anything
+// to the native `jsonEditor` handler (guard on `!active`). A stale menu command
+// or a host calling requestSave before/without entering edit mode must be inert.
+section("B5. requestSave with no active editor posts no messages");
+{
+  const messages = [];
+  globalThis.window.webkit = {
+    messageHandlers: {
+      jsonEditor: { postMessage: (msg) => { messages.push(msg); } },
+    },
+  };
+
+  // Ensure no editor is live (defensive; prior sections exit theirs).
+  MDPJSONEditor.exit();
+
+  MDPJSONEditor.requestSave();
+  drainFrames(); // also rule out any delayed post
+
+  assert(messages.length === 0,
+    "requestSave() with no active editor posts nothing (got " + messages.length +
+      " message(s): " + JSON.stringify(messages) + ")");
+
+  delete globalThis.window.webkit;
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);
