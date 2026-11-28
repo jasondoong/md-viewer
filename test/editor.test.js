@@ -387,6 +387,60 @@ section("B3. invalid input '{bad' → state valid:false + nonempty error, save d
   delete globalThis.window.webkit;
 }
 
+// B4. requestSave reports to native synchronously (no rAF involved): for valid
+// JSON it posts {kind:"save", ok:true, text:<full current text>}; for invalid
+// JSON it posts {kind:"save", ok:false, error:<nonempty>} and must NOT carry any
+// `text` property (native must never be handed invalid text to write).
+section("B4. requestSave: valid → save ok:true + full text; invalid → save ok:false + error, no text");
+{
+  const messages = [];
+  globalThis.window.webkit = {
+    messageHandlers: {
+      jsonEditor: { postMessage: (msg) => { messages.push(msg); } },
+    },
+  };
+
+  const host = new MockElement("div");
+  const ctrl = MDPJSONEditor.enter(host, { documentID: "b4", source: '{"a":1}' });
+  assert(ctrl != null, "enter returns a controller");
+  const ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null, "host contains .json-editor-textarea");
+
+  // (a) Valid: make a change, let the throttled state report flush, then save.
+  ta.value = '{"a":2,"b":[1,2,3]}';
+  ta.dispatchEvent("input");
+  drainFrames();
+
+  const beforeSave = messages.length;
+  MDPJSONEditor.requestSave();
+  const save = messages.length > beforeSave ? messages[messages.length - 1] : null;
+  assert(save != null && save.kind === "save",
+    "valid requestSave posts a save message (got: " + JSON.stringify(save) + ")");
+  assert(save != null && save.ok === true,
+    "valid save has ok:true (got: " + JSON.stringify(save && save.ok) + ")");
+  assert(save != null && save.text === ta.value,
+    "valid save carries the full current text, not the source (got: " + JSON.stringify(save && save.text) + ")");
+  assert(save != null && save.documentID === "b4",
+    "save carries the editor's documentID (got: " + JSON.stringify(save && save.documentID) + ")");
+
+  // (b) Invalid: save reports the error and must not include any text.
+  ta.value = "{bad";
+  const beforeBad = messages.length;
+  MDPJSONEditor.requestSave();
+  const bad = messages.length > beforeBad ? messages[messages.length - 1] : null;
+  assert(bad != null && bad.kind === "save",
+    "invalid requestSave posts a save message (got: " + JSON.stringify(bad) + ")");
+  assert(bad != null && bad.ok === false,
+    "invalid save has ok:false (got: " + JSON.stringify(bad && bad.ok) + ")");
+  assert(bad != null && typeof bad.error === "string" && bad.error.length > 0,
+    "invalid save carries a nonempty error (got: " + JSON.stringify(bad && bad.error) + ")");
+  assert(bad != null && !("text" in bad),
+    "invalid save must not carry a text property (got: " + JSON.stringify(bad) + ")");
+
+  MDPJSONEditor.exit();
+  delete globalThis.window.webkit;
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);
