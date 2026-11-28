@@ -133,6 +133,19 @@ class MockElement {
   // helpers above). Used by the B8 XSS gate to prove the payload never becomes
   // live markup inside the editor's host.
   get innerHTML() { return this._children.map(serializeNode).join(""); }
+  // Minimal setter (B10): no DOM parsing — children are cleared and the raw
+  // markup is recorded on the element for assertions (preview.js's Markdown
+  // branch assigns `content.innerHTML` after running marked).
+  set innerHTML(html) {
+    for (const c of this._children) c._parent = null;
+    this._children = [];
+    this._rawInnerHTML = String(html);
+  }
+
+  // Minimal querySelectorAll (B10): no selector parsing — returns zero matches
+  // so preview.js's Markdown post-processing (addHeadingIDs / highlight) is
+  // call-safe without a DOM parser.
+  querySelectorAll() { return []; }
 
   appendChild(child) {
     child._parent = this;
@@ -992,6 +1005,123 @@ section("B9. no window.webkit (handler-less host): enter + input + requestSave n
 
   MDPJSONEditor.exit();
   globalThis.window.postMessage = realPostMessage;
+}
+
+// B10. preview.js routing: `setJSONEdit(true)` → MDPJSONEditor.enter with the
+// content host and the last rendered payload's documentID + json source;
+// `setJSONEdit(false)` → MDPJSONEditor.exit() plus renderJSON(..., editMode
+// false) which re-mounts the tree for the current JSON document; rendering a
+// Markdown document → MDPJSONEditor.exit() so a live editor cannot linger
+// under non-JSON content.
+//
+// This is a ROUTING test: Web/preview.js is loaded for real (Module._compile,
+// as for json-editor.js) but the JSON editor/tree modules it routes to are
+// STUBS that record calls — real editor DOM behaviour is covered by A1–B9
+// above and by tree.test.js. The mock is extended minimally (getElementById +
+// body on document, matchMedia/addEventListener/scroll on window, an innerHTML
+// setter + querySelectorAll on elements); no DOM parser is implemented. MDPJSON
+// is the real json-preview.js module (already loaded above), so the JSON branch
+// parses for real before routing to the stub tree.
+section("B10. preview.js setJSONEdit routing: true→enter, false→exit+tree restore, markdown→exit");
+{
+  // Stub the modules preview.js routes to; record every call.
+  const calls = { enter: [], exit: 0, mount: [], clearActive: 0 };
+  const prevEditorGlobal = globalThis.MDPJSONEditor; // real editor (json-editor.js)
+  const prevTreeGlobal = globalThis.MDPJSONTree; // undefined here (tree not loaded)
+  globalThis.MDPJSONEditor = {
+    enter(host, opts) { calls.enter.push({ host: host, opts: opts }); return {}; },
+    exit() { calls.exit++; },
+    requestSave() {},
+    clear() {},
+  };
+  globalThis.MDPJSONTree = {
+    clearActive() { calls.clearActive++; },
+    mount(host, node, opts) {
+      calls.mount.push({ host: host, node: node, opts: opts });
+      return { complete: true }; // avoid the size-limit fallback path
+    },
+    expandAll() {},
+    collapseAll() {},
+  };
+
+  // Minimal mock extensions for preview.js's page setup (no DOM parsing).
+  const contentEl = new MockElement("div");
+  const baseEl = new MockElement("a");
+  doc.getElementById = (id) => (id === "content" ? contentEl : id === "doc-base" ? baseEl : null);
+  doc.body = new MockElement("body");
+  globalThis.window.matchMedia = () => ({ matches: false, addEventListener() {} });
+  globalThis.window.addEventListener = () => {};
+  globalThis.window.scrollTo = () => {};
+  globalThis.window.scrollX = 0;
+  globalThis.window.scrollY = 0;
+  // Stub marked: preview.js only needs .use() at load and .parse() per Markdown render.
+  globalThis.marked = { use() {}, parse: (md) => "<p>" + String(md) + "</p>" };
+
+  // Load preview.js for real (its IIFE installs window.MDP).
+  const previewSrc = fs.readFileSync(path.join(__dirname, "../Web/preview.js"), "utf8");
+  const previewModule = new Module("preview", null);
+  previewModule._compile(previewSrc, path.join(__dirname, "../Web/preview.js"));
+  const MDP = globalThis.window.MDP;
+  assert(MDP != null && typeof MDP.setJSONEdit === "function",
+    "preview.js defines window.MDP.setJSONEdit");
+
+  const jsonSource = '{"a":1}';
+
+  // (a) Render a JSON document, then setJSONEdit(true) → MDPJSONEditor.enter
+  // with the content host and the last payload's documentID + json source.
+  MDP.render({ kind: "json", json: jsonSource, documentID: "b10-a", resetScroll: true });
+  assert(calls.mount.length === 1,
+    "initial JSON render mounts the tree once (got " + calls.mount.length + ")");
+  assert(calls.mount[0].host === contentEl, "tree mounts into the content host");
+  assert(calls.mount[0].opts.documentID === "b10-a" && calls.mount[0].opts.source === jsonSource,
+    "tree mount carries the payload's documentID + source (got: " +
+      JSON.stringify(calls.mount[0].opts) + ")");
+
+  MDP.setJSONEdit(true);
+  assert(calls.enter.length === 1,
+    "setJSONEdit(true) calls MDPJSONEditor.enter once (got " + calls.enter.length + ")");
+  assert(calls.enter[0].host === contentEl, "enter targets the content host");
+  assert(calls.enter[0].opts.documentID === "b10-a",
+    "enter carries the last payload's documentID (got: " + JSON.stringify(calls.enter[0].opts) + ")");
+  assert(calls.enter[0].opts.source === jsonSource,
+    "enter carries the last payload's json source (got: " + JSON.stringify(calls.enter[0].opts) + ")");
+
+  // (b) setJSONEdit(false) → MDPJSONEditor.exit() and renderJSON(..., false):
+  // the tree is re-mounted for the current JSON document, with no re-enter.
+  const exitBefore = calls.exit;
+  const mountBefore = calls.mount.length;
+  MDP.setJSONEdit(false);
+  assert(calls.exit >= exitBefore + 1,
+    "setJSONEdit(false) calls MDPJSONEditor.exit (exit " + exitBefore + "→" + calls.exit + ")");
+  assert(calls.enter.length === 1, "setJSONEdit(false) does not call enter");
+  assert(calls.mount.length === mountBefore + 1,
+    "setJSONEdit(false) re-renders the JSON tree (mount " + mountBefore + "→" + calls.mount.length + ")");
+  const restored = calls.mount[calls.mount.length - 1];
+  assert(restored.host === contentEl && restored.opts.documentID === "b10-a" &&
+         restored.opts.source === jsonSource,
+    "restored tree mount is the current JSON document, rendered read-only (got: " +
+      JSON.stringify(restored.opts) + ")");
+
+  // (c) Render Markdown while a live editor is present → MDPJSONEditor.exit()
+  // tears it down (no JSON tree re-mount on the Markdown path).
+  MDP.setJSONEdit(true); // editor live again
+  assert(calls.enter.length === 2, "setJSONEdit(true) again re-enters the editor");
+  const exitBeforeMd = calls.exit;
+  const mountBeforeMd = calls.mount.length;
+  MDP.render({ kind: "markdown", markdown: "# B10", documentID: "b10-c", resetScroll: true });
+  assert(calls.exit === exitBeforeMd + 1,
+    "Markdown render calls MDPJSONEditor.exit to reclaim the live editor (exit " +
+      exitBeforeMd + "→" + calls.exit + ")");
+  assert(calls.mount.length === mountBeforeMd,
+    "Markdown render does not re-mount the JSON tree");
+  assert(contentEl._rawInnerHTML === "<p># B10</p>",
+    "Markdown render went through the Markdown branch (content: " +
+      JSON.stringify(contentEl._rawInnerHTML) + ")");
+
+  // Restore the real modules for any later sections.
+  globalThis.MDPJSONEditor = prevEditorGlobal;
+  globalThis.MDPJSONTree = prevTreeGlobal;
+  delete globalThis.marked;
 }
 
 // ---- Summary -----------------------------------------------------------
