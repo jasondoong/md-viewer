@@ -288,6 +288,20 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testNonJSONSelectionCannotEditJSON() async throws {
+        let doc = try write("README.md", "# hello")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "README.md")
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        // C1: the edit/save flow is JSON-only; a Markdown selection is never offered
+        // for editing.
+        XCTAssertFalse(workspace.canEditJSON)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
