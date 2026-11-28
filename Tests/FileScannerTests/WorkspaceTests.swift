@@ -410,6 +410,53 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testRequestJSONSaveOnlyWhenEditingDirtyAndValid() async throws {
+        // C6: `requestJSONSave` emits a one-shot save command only when the live
+        // editor is active (editing), reports dirty changes, and the content is
+        // valid JSON; the command carries the current document identity and render
+        // version. This guard matches the "Save JSON…" menu enable condition in
+        // MDPreviewApp.swift (Save is shown only while editing and enabled only
+        // when dirty+valid).
+        let doc = try write("data.json", "{\"a\":1}")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Not editing yet: saving is a no-op (no command).
+        XCTAssertFalse(workspace.jsonEditing)
+        workspace.requestJSONSave()
+        XCTAssertNil(workspace.jsonSaveCommand)
+
+        // Editing but pristine (not dirty): saving is a no-op (no command).
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        workspace.requestJSONSave()
+        XCTAssertNil(workspace.jsonSaveCommand)
+
+        // Dirty but invalid JSON: saving is a no-op (no command).
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: false, error: "expected value")
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertFalse(workspace.jsonEditValid)
+        workspace.requestJSONSave()
+        XCTAssertNil(workspace.jsonSaveCommand)
+
+        // Editing + dirty + valid: a save command is emitted with the current
+        // document identity and render version.
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        workspace.requestJSONSave()
+        XCTAssertNotNil(workspace.jsonSaveCommand)
+        XCTAssertEqual(workspace.jsonSaveCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.jsonSaveCommand?.renderVersion, workspace.renderVersion)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.

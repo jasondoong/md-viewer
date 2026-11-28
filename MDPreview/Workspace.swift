@@ -212,6 +212,10 @@ final class Workspace {
         jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
     }
 
+    /// Save the live editor's content. Proceeds only while the editor is active,
+    /// dirty and valid — the same condition that enables "Save JSON…" in the JSON
+    /// menu (MDPreviewApp.swift), which shows Save only while editing. This keeps
+    /// the guard and the menu in lock-step (C6).
     func requestJSONSave() {
         guard jsonEditing, jsonEditDirty, jsonEditValid else { return }
         jsonSaveCommand = JSONSaveCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion)
