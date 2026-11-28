@@ -302,6 +302,39 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testOversizedJSONWithinSizeLimitCannotEditJSON() async throws {
+        // C2: a valid JSON file between the edit limit (editorTextLimit) and the read
+        // limit (jsonSizeLimit) loads normally, but is never offered for editing and
+        // `requestJSONEditStart` must not produce an edit command.
+        // Build ~6 MiB of valid JSON by repeating one small object (45 bytes, plus a
+        // comma separator): total = 46 * count + 1 bytes.
+        let unit = "{\"k\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}"
+        let count = 136_770
+        let text = "[" + Array(repeating: unit, count: count).joined(separator: ",") + "]"
+        let size = text.utf8.count
+        XCTAssertGreaterThan(size, Workspace.editorTextLimit)
+        XCTAssertLessThan(size, FileScanner.jsonSizeLimit)
+        // Sanity: the payload really is valid JSON, not just large.
+        XCTAssertNotNil(try JSONSerialization.jsonObject(with: Data(text.utf8)))
+
+        let large = try write("large-edit.json", text)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(large)
+        // Within the read limit: the content is loaded in full.
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertNil(workspace.jsonSizeLimitExceeded)
+        XCTAssertEqual(workspace.markdown, text)
+        // Above the edit limit: no editing is offered and starting an edit is a no-op.
+        XCTAssertFalse(workspace.canEditJSON)
+        workspace.requestJSONEditStart()
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonEditCommand)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
