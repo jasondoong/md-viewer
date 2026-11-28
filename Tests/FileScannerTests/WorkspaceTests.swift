@@ -457,6 +457,46 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testRequestJSONEditCancelDiscardsDraftAndEmitsExitCommand() async throws {
+        // C7: cancelling an edit discards the in-progress draft without writing
+        // anything: the native editing/dirty state resets and a one-shot
+        // `editing: false` command is emitted carrying the current document
+        // identity and render version, while the original file's bytes on disk
+        // stay unchanged.
+        let original = "{\"a\":1}"
+        let doc = try write("data.json", original)
+        let originalBytes = try Data(contentsOf: doc)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and simulate the web editor reporting in-progress
+        // (dirty) changes.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertEqual(workspace.jsonEditCommand?.editing, true)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // Cancel: editing and dirty reset, and an `editing: false` command is
+        // emitted for the current document.
+        workspace.requestJSONEditCancel()
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertNotNil(workspace.jsonEditCommand)
+        XCTAssertEqual(workspace.jsonEditCommand?.editing, false)
+        XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, workspace.renderVersion)
+
+        // No write happened: the original file's bytes are unchanged.
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
