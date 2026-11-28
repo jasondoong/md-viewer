@@ -163,6 +163,10 @@ globalThis.window = {
   getSelection: () => ({ type: "None" }),
   innerHeight: 800,
 };
+// Match a real browser: the bare globals are the same functions as on window
+// (json-editor.js resolves rAF via the bare global, as in WKWebView).
+globalThis.requestAnimationFrame = globalThis.window.requestAnimationFrame;
+globalThis.cancelAnimationFrame = globalThis.window.cancelAnimationFrame;
 
 // Drain all queued rAF callbacks.
 function drainFrames(maxIterations) {
