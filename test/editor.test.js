@@ -338,6 +338,55 @@ section("B2. input updates dirty/valid and posts state via webkit jsonEditor han
   delete globalThis.window.webkit;
 }
 
+// B3. Invalid JSON: the rAF-throttled state report is valid:false with a
+// nonempty error, the Save button is disabled, and the status element carries
+// the invalid style class.
+section("B3. invalid input '{bad' → state valid:false + nonempty error, save disabled, status invalid class after rAF drain");
+{
+  const messages = [];
+  globalThis.window.webkit = {
+    messageHandlers: {
+      jsonEditor: { postMessage: (msg) => { messages.push(msg); } },
+    },
+  };
+
+  const host = new MockElement("div");
+  const ctrl = MDPJSONEditor.enter(host, { documentID: "b3", source: '{"a":1}' });
+  assert(ctrl != null, "enter returns a controller");
+  const ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null, "host contains .json-editor-textarea");
+  const save = host.querySelector(".json-editor-save");
+  assert(save != null, "host contains .json-editor-save");
+  const status = host.querySelector(".json-editor-status");
+  assert(status != null, "host contains .json-editor-status");
+  const afterEnter = messages.length;
+
+  // Type an invalid fragment and fire `input`; the report arrives after rAF drain.
+  ta.value = "{bad";
+  ta.dispatchEvent("input");
+  assert(messages.length === afterEnter,
+    "input alone posts nothing (report is throttled to an animation frame)");
+  drainFrames();
+
+  const last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state",
+    "after draining rAF, a state message was posted (got: " + JSON.stringify(last) + ")");
+  assert(last != null && last.documentID === "b3",
+    "state carries the editor's documentID (got: " + JSON.stringify(last && last.documentID) + ")");
+  assert(last != null && last.valid === false,
+    "state.valid is false for invalid JSON (got: " + JSON.stringify(last && last.valid) + ")");
+  assert(last != null && typeof last.error === "string" && last.error.length > 0,
+    "state.error is a nonempty string for invalid JSON (got: " + JSON.stringify(last && last.error) + ")");
+  assert(save.disabled === true,
+    ".json-editor-save.disabled is true while the JSON is invalid (got: " + save.disabled + ")");
+  assert(status.classList.contains("json-editor-status-invalid"),
+    ".json-editor-status carries the invalid style class (classes: " +
+      JSON.stringify([...status.classList._set]) + ")");
+
+  MDPJSONEditor.exit();
+  delete globalThis.window.webkit;
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);
