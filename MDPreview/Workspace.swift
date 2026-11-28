@@ -45,8 +45,16 @@ final class Workspace {
     /// tears the live editor down on the next (non-edit) render, discarding in-progress
     /// text for the old identity. A command is not sent because the new document's
     /// identity/version already makes any stale edit command inert.
+    ///
+    /// E2 (option a): the implicit discard surfaces a transient notice, but only when
+    /// the discarded edit had unsaved (dirty) changes; a pristine edit shows none, and
+    /// an older notice is still cleared in that case. Normal window close (⌘W) keeps
+    /// its system behavior and is not intercepted here. Explicit user actions keep
+    /// their own notices: cancel clears the notice, and a save result sets its own
+    /// success/failure notice — neither goes through this path.
     private func endJSONEditing() {
         guard jsonEditing || jsonEditDirty else { return }
+        jsonSaveNotice = jsonEditDirty ? "有未儲存變更已丟棄。" : nil
         jsonEditing = false
         jsonEditDirty = false
         jsonEditValid = true
@@ -54,7 +62,6 @@ final class Workspace {
         // (documented nil when not editing); a stale error would otherwise leak
         // into the next document.
         jsonEditorError = nil
-        jsonSaveNotice = nil
         jsonEditBaseline = nil
     }
 

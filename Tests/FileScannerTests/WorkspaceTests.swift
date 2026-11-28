@@ -627,6 +627,10 @@ final class WorkspaceTests: XCTestCase {
         workspace.requestJSONEditCancel()
         XCTAssertFalse(workspace.jsonEditing)
         XCTAssertFalse(workspace.jsonEditDirty)
+        // E2(a): an explicit cancel is the user's own action, so the
+        // "unsaved changes discarded" notice must not fire here (it is reserved
+        // for implicit document/folder/paste switches).
+        XCTAssertNil(workspace.jsonSaveNotice)
         XCTAssertNotNil(workspace.jsonEditCommand)
         XCTAssertEqual(workspace.jsonEditCommand?.editing, false)
         XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
@@ -1148,18 +1152,34 @@ final class WorkspaceTests: XCTestCase {
 
     @MainActor
     func testSelectingAnotherFileDiscardsInprogressEdit() async throws {
-        // C12: unsaved changes are discarded (silently, per SPEC) when the active
-        // document changes: selecting B while A is in edit mode with a dirty,
-        // invalid draft and a pending save-failure notice resets the native editing
-        // state (editing/dirty false, valid true), clears the transient save notice
-        // and the editor error (documented nil when not editing), loads B, and
-        // writes nothing — A's bytes on disk stay unchanged.
+        // C12 + E2(a): unsaved changes are discarded when the active document
+        // changes: selecting B while A is in edit mode resets the native editing
+        // state (editing/dirty false, valid true), clears the editor error
+        // (documented nil when not editing), loads B, and writes nothing — A's
+        // bytes on disk stay unchanged. E2(a) refines the earlier silent behavior:
+        // the discard surfaces a transient notice, but only when the discarded
+        // edit had unsaved (dirty) changes; a pristine edit shows none. The normal
+        // system window close (⌘W) is untouched — option (a) does not intercept it.
         let a = try write("a.json", "{\"a\":1}")
         let b = try write("b.json", "{\"b\":2}")
         let aBytes = try Data(contentsOf: a)
         let workspace = Workspace()
         workspace.open(folder: root)
         try await waitForScan(workspace)
+
+        // Pristine control: enter edit mode on A and switch to B with no unsaved
+        // changes — no discard notice fires.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .json)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        workspace.select(b)
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "b.json")
+        XCTAssertEqual(workspace.markdown, "{\"b\":2}")
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonSaveNotice)
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
 
         // Enter edit mode on A and simulate the web editor: dirty+valid, then the
         // user breaks the JSON (invalid with a reported error), then a save attempt
@@ -1178,18 +1198,21 @@ final class WorkspaceTests: XCTestCase {
         workspace.handleJSONSaveResult(ok: false, text: nil, error: "bad save")
         XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：bad save")
 
-        // Switch to B: the in-progress edit on A is discarded and B loads.
+        // Switch to B: the in-progress edit on A is discarded and B loads, with a
+        // transient notice that unsaved changes were lost (replacing the older
+        // save-failure notice).
         workspace.select(b)
         XCTAssertEqual(workspace.selection?.lastPathComponent, "b.json")
         XCTAssertEqual(workspace.markdown, "{\"b\":2}")
 
         // Native editing state fully reset, including the documented-nil editor
-        // error and the transient save notice.
+        // error.
         XCTAssertFalse(workspace.jsonEditing)
         XCTAssertFalse(workspace.jsonEditDirty)
         XCTAssertTrue(workspace.jsonEditValid)
         XCTAssertNil(workspace.jsonEditorError)
-        XCTAssertNil(workspace.jsonSaveNotice)
+        // E2(a): the dirty discard is surfaced, not silent.
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
 
         // Nothing was written: A's bytes on disk are unchanged.
         XCTAssertEqual(try Data(contentsOf: a), aBytes)
@@ -1232,7 +1255,10 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(workspace.jsonEditDirty)
         XCTAssertTrue(workspace.jsonEditValid)
         XCTAssertNil(workspace.jsonEditorError)
-        XCTAssertNil(workspace.jsonSaveNotice)
+        // E2(a): the dirty discard is surfaced, and the notice survives the whole
+        // switch — it is still present after the post-scan auto-selection of the
+        // new folder's file.
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
 
         // Nothing was written: A's bytes on disk are unchanged.
         XCTAssertEqual(try Data(contentsOf: a), aBytes)
@@ -1269,7 +1295,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(workspace.jsonEditDirty)
         XCTAssertTrue(workspace.jsonEditValid)
         XCTAssertNil(workspace.jsonEditorError)
-        XCTAssertNil(workspace.jsonSaveNotice)
+        // E2(a): the dirty discard is surfaced, not silent.
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
 
         // The pasted document is now the active one, served from memory under a
         // fresh identity, without touching the file selection or recents.
@@ -1323,7 +1350,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(workspace.jsonEditDirty)
         XCTAssertTrue(workspace.jsonEditValid)
         XCTAssertNil(workspace.jsonEditorError)
-        XCTAssertNil(workspace.jsonSaveNotice)
+        // E2(a): the dirty discard is surfaced, not silent.
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
 
         // The pasted document is active again with its original identity kept.
         XCTAssertTrue(workspace.isPastedSelected)
