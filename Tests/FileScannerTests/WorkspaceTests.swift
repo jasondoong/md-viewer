@@ -903,6 +903,81 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testFileSystemEventDoesNotReloadDuringEditing() async throws {
+        // C14: while the selected file is in JSON edit mode, a folder-watch
+        // event for that file must not reload its content: the in-memory
+        // markdown stays the editor baseline (what was on disk when editing
+        // started), so an external write cannot clobber the baseline the
+        // editor compares against. The debounced tree rescan still runs while
+        // editing so the sidebar stays fresh.
+        let original = "{\"a\":1}"
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertEqual(workspace.markdown, original)
+
+        // Control (not editing): the same event path reloads the selected file,
+        // proving the event path exercised below is real and not vacuous.
+        let firstExternal = "{\"a\":\"external-1\"}"
+        try Data(firstExternal.utf8).write(to: doc)
+        let controlVersion = workspace.renderVersion
+        workspace.handleFileSystemEvents([doc.path])
+        XCTAssertEqual(workspace.markdown, firstExternal)
+        XCTAssertGreaterThan(workspace.renderVersion, controlVersion)
+
+        // Enter edit mode; the reloaded content is now the editor baseline.
+        let payloadID = workspace.documentID?.payloadString
+        XCTAssertNotNil(payloadID)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        let baseline = workspace.markdown
+        let versionAtEditStart = workspace.renderVersion
+
+        // An external actor rewrites the file while editing.
+        let secondExternal = "{\"a\":\"external-2\"}"
+        try Data(secondExternal.utf8).write(to: doc)
+        XCTAssertEqual(try Data(contentsOf: doc), Data(secondExternal.utf8))
+
+        // The folder-watch event fires for the selected file — the exact
+        // entry point FolderWatcher's FSEvents callback uses. While editing,
+        // the content must not be reloaded.
+        workspace.handleFileSystemEvents([doc.path])
+
+        // Baseline markdown intact: not replaced by the external content, no
+        // reload happened (renderVersion unchanged), no load error, and the
+        // editing session is unchanged.
+        XCTAssertEqual(workspace.markdown, baseline)
+        XCTAssertEqual(workspace.renderVersion, versionAtEditStart)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        // The external write is real and stays on disk (the test cannot rely
+        // on the workspace to restore it).
+        XCTAssertEqual(try Data(contentsOf: doc), Data(secondExternal.utf8))
+
+        // The tree rescan path still runs while editing (the sidebar stays
+        // fresh): a file created during editing appears after the debounced
+        // rescan. The rescan re-binds by URL equality (a no-op for the same
+        // path) and must not end the edit or reload the baseline.
+        _ = try write("new-during-edit.md", "fresh")
+        for _ in 0..<150 {
+            if workspace.allFiles.contains(where: { $0.lastPathComponent == "new-during-edit.md" }) { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(workspace.allFiles.contains(where: { $0.lastPathComponent == "new-during-edit.md" }))
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "data.json")
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertEqual(workspace.markdown, baseline)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.

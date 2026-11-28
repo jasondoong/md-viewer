@@ -666,7 +666,10 @@ final class Workspace {
 
     // MARK: - File system events
 
-    private func handleFileSystemEvents(_ paths: [String]) {
+    /// Entry point for folder-watch events (FolderWatcher's FSEvents callback
+    /// dispatches here on the main queue). Exposed at module level so tests can
+    /// exercise the event path deterministically without waiting on FSEvents.
+    func handleFileSystemEvents(_ paths: [String]) {
         // While editing, a folder-watch event for the current file must not reload its
         // content: that would clobber the on-disk source baseline the editor compares
         // against. The tree rescan below still runs so the sidebar stays fresh.
