@@ -91,6 +91,26 @@ struct WorkspaceCommands: Commands {
                 .disabled(workspace == nil || workspace?.isPastedSelected == true)
         }
 
+        // JSON edit / save. The menu swaps between an "Edit" entry (when viewing the
+        // tree) and "Save / Cancel" entries (while the live editor is active). Save is
+        // enabled only when the current edit is both dirty and valid JSON; the web
+        // layer validates and native performs the write. Pasted documents save to a
+        // user-chosen path; file documents save back to the opened source file.
+        CommandMenu("JSON") {
+            if workspace?.jsonEditing == true {
+                Button("Save JSON…") { workspace?.requestJSONSave() }
+                    .keyboardShortcut("s")
+                    .disabled(workspace == nil
+                              || workspace?.jsonEditDirty != true
+                              || workspace?.jsonEditValid != true)
+                Button("Cancel Editing") { workspace?.requestJSONEditCancel() }
+                    .disabled(workspace == nil)
+            } else {
+                Button("Edit JSON") { workspace?.requestJSONEditStart() }
+                    .disabled(workspace == nil || !(workspace?.canEditJSON ?? false))
+            }
+        }
+
         CommandGroup(after: .toolbar) {
             Button("Zoom In") { workspace?.zoom(by: 0.1) }
                 .keyboardShortcut("=")

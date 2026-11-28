@@ -1,0 +1,263 @@
+// test/editor.test.js — A1: skeleton + public-API lock-in for MDPJSONEditor.
+// Run: node test/editor.test.js
+//
+// Loads Web/json-preview.js (provides MDPJSON.parse / lineColumn) then
+// Web/json-editor.js via Module._compile, mirroring tree.test.js's minimal DOM
+// mock + manual-rAF pattern. A1 only locks in that MDPJSONEditor exists and
+// exposes enter/exit/requestSave/clear and can be driven through them without
+// throwing. Deeper DOM behaviour (textarea value, save routing, etc.) is added
+// in later steps (A2/B*).
+
+"use strict";
+
+// ---- Minimal DOM mock ---------------------------------------------------
+// (Subset of tree.test.js's mock, sufficient to load and drive the editor's
+// public API. Incomplete pieces are filled in later steps.)
+
+class TextNode {
+  constructor(text) {
+    this.nodeType = 3;
+    this._text = String(text);
+    this._parent = null;
+  }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); }
+  get firstChild() { return null; }
+  get parentNode() { return this._parent; }
+}
+
+class ClassList {
+  constructor() { this._set = new Set(); }
+  add(c) { this._set.add(c); }
+  remove(c) { this._set.delete(c); }
+  contains(c) { return this._set.has(c); }
+  // Match DOM semantics: force the class on/off based on the force flag.
+  toggle(c, force) {
+    const has = this._set.has(c);
+    const on = (force === undefined) ? !has : !!force;
+    if (on) this._set.add(c); else this._set.delete(c);
+    return on;
+  }
+  get length() { return this._set.size; }
+}
+
+class MockElement {
+  constructor(tag) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this._children = [];
+    this._parent = null;
+    this._listeners = {};
+    this._attributes = {};
+    this._className = "";
+    this.style = {};
+    this.tabIndex = 0;
+    this._classList = new ClassList();
+    this._focused = false;
+    this._hidden = false;
+    // Form controls (textarea/button) expose value/disabled as plain props.
+    this.value = "";
+    this.disabled = false;
+    this.type = "";
+  }
+
+  get hidden() { return this._hidden; }
+  set hidden(v) { this._hidden = !!v; }
+
+  get className() { return this._className; }
+  set className(v) {
+    this._className = String(v);
+    this._classList = new ClassList();
+    this._className.split(/\s+/).filter(Boolean).forEach(c => this._classList.add(c));
+  }
+
+  get classList() { return this._classList; }
+
+  get firstChild() { return this._children[0] || null; }
+  get lastChild() { return this._children[this._children.length - 1] || null; }
+  get parentNode() { return this._parent; }
+  get children() { return this._children.filter(c => c.nodeType === 1); }
+
+  get textContent() {
+    return this._children.map(c => {
+      if (c.nodeType === 3) return c.textContent;
+      return c.textContent || "";
+    }).join("");
+  }
+  set textContent(v) {
+    this._children = [];
+    if (v) this._children.push(new TextNode(v));
+  }
+
+  appendChild(child) {
+    child._parent = this;
+    this._children.push(child);
+    return child;
+  }
+
+  remove() {
+    if (this._parent) this._parent.removeChild(this);
+  }
+
+  removeChild(child) {
+    const i = this._children.indexOf(child);
+    if (i !== -1) { this._children.splice(i, 1); child._parent = null; }
+    return child;
+  }
+
+  setAttribute(name, val) { this._attributes[name] = String(val); }
+  getAttribute(name) { return this._attributes[name] != null ? this._attributes[name] : null; }
+  removeAttribute(name) { delete this._attributes[name]; }
+
+  addEventListener(type, fn) {
+    if (!this._listeners[type]) this._listeners[type] = [];
+    this._listeners[type].push(fn);
+  }
+  dispatchEvent(type, ev) {
+    (this._listeners[type] || []).forEach(fn => fn(ev || { preventDefault() {} }));
+  }
+  click() { this.dispatchEvent("click"); }
+  focus() { this._focused = true; }
+
+  // Minimal class-selector support for the editor's structure assertions: a
+  // leading-dot selector (".foo") matches the first descendant element bearing
+  // that class. Descendants only (matches DOM querySelector, excludes self).
+  querySelector(selector) {
+    let cls = null;
+    if (typeof selector === "string" && selector.charAt(0) === ".") cls = selector.slice(1);
+    const found = [];
+    const walk = (node) => {
+      for (const child of node._children) {
+        if (child.nodeType !== 1) continue;
+        if (cls == null ? true : child.classList.contains(cls)) found.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return found[0] || null;
+  }
+}
+
+// ---- Build a mock document ----------------------------------------------
+function makeDoc() {
+  return {
+    _active: null,
+    createTextNode(t) { return new TextNode(t); },
+    createElement(tag) { return new MockElement(tag); },
+    addEventListener() {},
+    get activeElement() { return this._active || null; },
+    set activeElement(v) { this._active = v; },
+  };
+}
+
+// ---- Load modules -------------------------------------------------------
+const MDPJSON = require("../Web/json-preview.js");
+
+const doc = makeDoc();
+let rafQueue = [];
+let rafId = 0;
+globalThis.document = doc;
+globalThis.window = {
+  requestAnimationFrame: (cb) => { rafQueue.push(cb); return ++rafId; },
+  cancelAnimationFrame: () => {},
+  getSelection: () => ({ type: "None" }),
+  innerHeight: 800,
+};
+
+// Drain all queued rAF callbacks.
+function drainFrames(maxIterations) {
+  const limit = maxIterations || 200;
+  let i = 0;
+  while (rafQueue.length > 0 && i < limit) {
+    const batch = rafQueue.splice(0, rafQueue.length);
+    for (const cb of batch) { if (cb) cb(0); }
+    i++;
+  }
+}
+
+// Load json-editor.js (runs its IIFE, sets globalThis.MDPJSONEditor) with our
+// synchronous rAF, mirroring how tree.test.js loads json-tree.js.
+const fs = require("fs");
+const path = require("path");
+const Module = require("module");
+const editorSrc = fs.readFileSync(path.join(__dirname, "../Web/json-editor.js"), "utf8");
+const editorModule = new Module("json-editor", null);
+editorModule._compile(editorSrc, path.join(__dirname, "../Web/json-editor.js"));
+const MDPJSONEditor = editorModule.exports;
+
+// ---- Test helpers -------------------------------------------------------
+let passed = 0, failed = 0;
+function assert(cond, msg) {
+  if (cond) { passed++; }
+  else { failed++; console.error("  FAIL: " + msg); }
+}
+function section(name) { console.log("\n" + name); }
+
+// ---- Tests --------------------------------------------------------------
+
+// A1.1 MDPJSONEditor public API surface exists.
+section("A1.1 MDPJSONEditor public API surface");
+assert(MDPJSONEditor != null, "MDPJSONEditor is exported/defined");
+assert(MDPJSONEditor && typeof MDPJSONEditor.enter === "function", "enter is a function");
+assert(MDPJSONEditor && typeof MDPJSONEditor.exit === "function", "exit is a function");
+assert(MDPJSONEditor && typeof MDPJSONEditor.requestSave === "function", "requestSave is a function");
+assert(MDPJSONEditor && typeof MDPJSONEditor.clear === "function", "clear is a function");
+assert(MDPJSONEditor && MDPJSONEditor.limits && MDPJSONEditor.limits.editorMaxBytes === 5 * 1024 * 1024,
+  "limits.editorMaxBytes is 5 MiB");
+
+// A1.2 Guard: enter(null) is a no-op returning null (no host, no doc needed).
+section("A1.2 enter(null) guard");
+assert(MDPJSONEditor.enter(null, { documentID: "x", source: "{}" }) === null,
+  "enter(null, …) returns null");
+
+// A1.3 Driving the full public API lifecycle does not throw.
+section("A1.3 enter / requestSave / exit / clear lifecycle");
+{
+  const host = new MockElement("div");
+  const ctrl = MDPJSONEditor.enter(host, { documentID: "d1", source: '{"a":1}' });
+  assert(ctrl != null, "enter returns a controller");
+  assert(typeof ctrl.requestSave === "function", "controller.requestSave is a function");
+  assert(typeof ctrl.exit === "function", "controller.exit is a function");
+
+  // requestSave on the live editor must run without throwing.
+  MDPJSONEditor.requestSave();
+  assert(true, "MDPJSONEditor.requestSave() did not throw");
+
+  // exit tears down the live editor.
+  MDPJSONEditor.exit();
+  assert(true, "MDPJSONEditor.exit() did not throw");
+
+  // clear is callable on the identity without throwing.
+  MDPJSONEditor.clear("d1");
+  assert(true, "MDPJSONEditor.clear(documentID) did not throw");
+}
+
+// A1.4 No-op guards when there is no live editor.
+section("A1.4 requestSave/exit no-ops without a live editor");
+{
+  MDPJSONEditor.requestSave(); // no active editor → no throw
+  MDPJSONEditor.exit();        // no active editor → no throw
+  MDPJSONEditor.clear("never"); // unknown id → no throw
+  assert(true, "no-op calls with no live editor did not throw");
+}
+
+// A2. enter(host, {documentID, source}) returns a controller and injects the
+// editor DOM (.json-editor-textarea and .json-editor-save) under host.
+section("A2. enter injects .json-editor-textarea and .json-editor-save");
+{
+  const host = new MockElement("div");
+  const ctrl = MDPJSONEditor.enter(host, { documentID: "d2", source: '{"b":2}' });
+  assert(ctrl != null, "enter returns a controller");
+  assert(typeof ctrl.requestSave === "function", "controller exposes requestSave");
+  assert(typeof ctrl.exit === "function", "controller exposes exit");
+  const ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null, "host contains .json-editor-textarea");
+  const save = host.querySelector(".json-editor-save");
+  assert(save != null, "host contains .json-editor-save");
+}
+
+// ---- Summary -----------------------------------------------------------
+console.log("\n" + "=".repeat(50));
+console.log("  Passed: " + passed + "  Failed: " + failed);
+console.log("=".repeat(50));
+process.exit(failed > 0 ? 1 : 0);

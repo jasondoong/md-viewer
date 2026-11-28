@@ -88,6 +88,74 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testPastedSaveUsesInjectedPanel() throws {
+        let workspace = Workspace()
+        workspace.submitPastedJSON("{\"a\":1}")
+        // Enter edit mode and report the live editor as dirty + valid (as the web layer
+        // would), so `requestJSONSave` passes its guard.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(
+            documentID: workspace.documentID?.payloadString, dirty: true, valid: true, error: nil)
+
+        let target = root.appendingPathComponent("saved-paste.json")
+        var calls: [String] = []
+        workspace.jsonSavePanelHandler = { name in
+            calls.append(name)
+            return (url: target, cancelled: false)
+        }
+        workspace.requestJSONSave()
+        XCTAssertNotNil(workspace.jsonSaveCommand)
+        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+
+        // The injected panel was used (with the default name) instead of a modal one.
+        XCTAssertEqual(calls, ["pasted.json"])
+        // The target file holds exactly the saved text.
+        XCTAssertEqual(try Data(contentsOf: target), Data("{\"a\":2}".utf8))
+        // The chosen location is not a file location for this window: it is not treated
+        // as a recent file and does not touch the last-folder/last-file defaults.
+        XCTAssertFalse(workspace.recentFiles.contains { $0.path == target.path })
+        XCTAssertNil(UserDefaults.standard.object(forKey: "lastFolder"))
+        XCTAssertNil(UserDefaults.standard.object(forKey: "lastFile"))
+    }
+
+    @MainActor
+    func testPastedSaveCancelResetsEditing() throws {
+        let workspace = Workspace()
+        workspace.submitPastedJSON("{\"a\":1}")
+        // Enter edit mode and report the live editor as dirty + valid (as the web layer
+        // would), so `requestJSONSave` passes its guard.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(
+            documentID: workspace.documentID?.payloadString, dirty: true, valid: true, error: nil)
+
+        // The injected panel reports the user cancelled the save (a URL may still be
+        // present as the pre-filled default; cancellation must take precedence).
+        let candidate = root.appendingPathComponent("cancelled-paste.json")
+        var calls: [String] = []
+        workspace.jsonSavePanelHandler = { name in
+            calls.append(name)
+            return (url: candidate, cancelled: true)
+        }
+        workspace.requestJSONSave()
+        XCTAssertNotNil(workspace.jsonSaveCommand)
+        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+
+        // Cancellation writes nothing to disk.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: candidate.path))
+        // The cancel path resets the editing state instead of leaking it: no longer
+        // editing, no longer dirty, and validity restored for the next action.
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        // The outcome is reported as a cancellation notice.
+        XCTAssertEqual(workspace.jsonSaveNotice, "未儲存（已取消）。")
+        // The memory-only pasted document is untouched by the cancelled save.
+        XCTAssertEqual(workspace.markdown, "{\"a\":1}")
+    }
+
+    @MainActor
     func testSearchNavigationAndExpandedRows() async throws {
         _ = try write("README.md", "readme")
         let nested = try write("docs/guide.md", "guide")

@@ -18,6 +18,8 @@ final class Workspace {
             guard selection != oldValue else { return }
             // Selecting a file ends any active pasted-document selection.
             if selection != nil { isPastedSelected = false }
+            // Switching documents abandons any in-progress JSON edit.
+            endJSONEditing()
             loadSelection()
         }
     }
@@ -37,6 +39,18 @@ final class Workspace {
     private(set) var pastedID: UUID?
     /// Whether the current document is the pasted one rather than a file.
     private(set) var isPastedSelected = false
+
+    /// Reset any in-progress JSON edit when the active document changes. The web layer
+    /// tears the live editor down on the next (non-edit) render, discarding in-progress
+    /// text for the old identity. A command is not sent because the new document's
+    /// identity/version already makes any stale edit command inert.
+    private func endJSONEditing() {
+        guard jsonEditing || jsonEditDirty else { return }
+        jsonEditing = false
+        jsonEditDirty = false
+        jsonEditValid = true
+        jsonSaveNotice = nil
+    }
 
     /// The kind of the current document, derived from the selection's extension.
     /// Mermaid (`.mmd`) is previewed as Markdown, so it reports `.markdown`.
@@ -125,6 +139,203 @@ final class Workspace {
         jsonTreeCommand = JSONTreeCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, expanded: false)
     }
 
+    // MARK: - JSON edit / save
+
+    /// Maximum UTF-8 byte length that may be edited in-memory and sent to the save
+    /// bridge. A document larger than this is not offered for editing (a textarea
+    /// over an unbounded payload would be unresponsive and the bridge would carry an
+    /// unbounded string). Matches the paste input limit.
+    static let editorTextLimit = 5 * 1024 * 1024
+
+    // Whether the current JSON document is in edit mode, plus the validity/dirtiness
+    // the web editor reports so the menu can enable or disable Save. These track the
+    // live editor only and reset on a non-JSON selection or an edit-mode exit.
+    private(set) var jsonEditing = false
+    private(set) var jsonEditDirty = false
+    private(set) var jsonEditValid = true
+    /// The current JSON syntax error reported by the live editor (when invalid), shown
+    /// in the editor; `nil` when valid or not editing.
+    private(set) var jsonEditorError: String?
+    /// Last save outcome shown transiently to the user (success or a refusal/error).
+    private(set) var jsonSaveNotice: String?
+
+    /// A one-shot request to toggle edit mode in the web layer. Dispatched like
+    /// `jsonTreeCommand`, gated on the current document identity and render version so
+    /// it cannot act on a stale document.
+    struct JSONEditCommand: Equatable, Identifiable {
+        let id: UUID
+        let documentID: DocumentID?
+        let renderVersion: Int
+        let editing: Bool
+    }
+    private(set) var jsonEditCommand: JSONEditCommand? = nil
+
+    /// A one-shot request to validate the live editor and write its content. The web
+    /// layer validates first and reports the result (and full text when valid) back
+    /// through the `jsonEditor` message handler; native performs the file write.
+    struct JSONSaveCommand: Equatable, Identifiable {
+        let id: UUID
+        let documentID: DocumentID?
+        let renderVersion: Int
+    }
+    private(set) var jsonSaveCommand: JSONSaveCommand? = nil
+
+    /// The user-chosen destination for saving a pasted document. When set (e.g. by a
+    /// test) it is called — on the main actor — with the default file name and returns
+    /// the chosen URL and whether the user cancelled; when `nil` the default
+    /// `NSSavePanel` is shown (on the main thread), preserving the original modal
+    /// behavior.
+    @ObservationIgnored var jsonSavePanelHandler: ((String) -> (url: URL?, cancelled: Bool))?
+
+    /// Whether the current document can enter edit mode: it must be JSON, must have
+    /// been read (an oversized file's content was not read), and its text must be
+    /// within the editable limit.
+    var canEditJSON: Bool {
+        guard documentKind == .json, jsonSizeLimitExceeded == nil else { return false }
+        return markdown.utf8.count <= Self.editorTextLimit
+    }
+
+    func requestJSONEditStart() {
+        guard canEditJSON, !jsonEditing else { return }
+        jsonEditing = true
+        jsonSaveNotice = nil
+        jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: true)
+    }
+
+    /// Leave edit mode and discard in-progress edits without writing anything.
+    func requestJSONEditCancel() {
+        guard jsonEditing else { return }
+        jsonEditing = false
+        jsonEditDirty = false
+        jsonEditValid = true
+        jsonSaveNotice = nil
+        jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
+    }
+
+    func requestJSONSave() {
+        guard jsonEditing, jsonEditDirty, jsonEditValid else { return }
+        jsonSaveCommand = JSONSaveCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion)
+    }
+
+    /// Dismiss the transient save-notice banner. The notice is otherwise cleared on
+    /// the next edit action (start / cancel / save / document switch).
+    func dismissJSONSaveNotice() {
+        jsonSaveNotice = nil
+    }
+
+    // MARK: - JSON editor bridge callbacks
+
+    /// Called from the web layer when the editor's state changes. Only the current
+    /// document's reports are applied so a stale async report cannot move the menu.
+    func handleJSONEditorState(documentID payloadID: String?, dirty: Bool, valid: Bool, error: String?) {
+        guard let current = documentID, payloadID == current.payloadString else { return }
+        jsonEditDirty = dirty
+        jsonEditValid = valid
+        jsonEditorError = (error ?? "").isEmpty ? nil : error
+    }
+
+    /// Called from the web layer after `requestSave` validation. On success the text
+    /// is written (to the source file for a file document, or a user-chosen path for a
+    /// pasted document); on failure the notice is surfaced and the editor is left open.
+    func handleJSONSaveResult(ok: Bool, text: String?, error: String?) {
+        guard ok, let text else {
+            jsonSaveNotice = "無法儲存：" + (error ?? "JSON 無效。")
+            return
+        }
+        saveJSON(text: text)
+    }
+
+    /// Write validated edited JSON. For a file document the write is confined to the
+    /// exact resolved path that was read (the same symlink-resolved, within-root check
+    /// the read path uses), so it never escapes the opened folder. A pasted document
+    /// has no file location, so it is written only to a user-chosen path and never
+    /// auto-persisted or added to recents. Both branches are atomic.
+    private func saveJSON(text: String) {
+        let data = Data(text.utf8)
+        if isPastedSelected {
+            writePastedJSON(data: data, text: text)
+            return
+        }
+        guard let selection else {
+            jsonSaveNotice = "沒有可存取的檔案。"
+            return
+        }
+        let resolved = selection.resolvingSymlinksInPath()
+        guard let root = rootURL else {
+            jsonSaveNotice = "尚未開啟資料夾。"
+            return
+        }
+        // Re-assert the read-path boundary: resolve symlinks and require the target to
+        // sit inside the opened folder. This is a single path-prefix check, not a
+        // complete security boundary (see AGENTS.md); it prevents writing outside root
+        // via a symlinked selection.
+        guard isDescendant(resolved.path, of: root.resolvingSymlinksInPath().path) else {
+            jsonSaveNotice = "已拒絕儲存：目標位於目前資料夾外。"
+            return
+        }
+        do {
+            try Workspace.writeJSONData(data, to: resolved)
+            // Reload from disk so the tree reflects the saved content, then leave edit
+            // mode and clear the web editor's in-progress text for this identity.
+            jsonEditing = false
+            jsonEditDirty = false
+            jsonEditValid = true
+            jsonSaveCommand = nil
+            loadContent(of: selection)
+            jsonSaveNotice = "已儲存 \(resolved.lastPathComponent)。"
+            jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
+        } catch {
+            jsonSaveNotice = "儲存失敗：\(error.localizedDescription)"
+        }
+    }
+
+    /// Write pasted JSON to a user-chosen location (no boundary constraint: the user
+    /// picks the destination). The pasted document stays in memory, untouched, and is
+    /// never added to recents or persisted.
+    private func writePastedJSON(data: Data, text: String) {
+        let (url, cancelled) = runSavePanel(defaultName: "pasted.json")
+        guard !cancelled, let url else {
+            // The user cancelled: reset the editing state the same way a document
+            // switch does, so the menu does not stay in "editing/dirty" with no save in
+            // flight. Only the native state is reset here; reclaiming the web editor is
+            // a separate step. The cancellation notice replaces the reset's nil notice.
+            endJSONEditing()
+            jsonSaveNotice = "未儲存（已取消）。"
+            return
+        }
+        do {
+            try Workspace.writeJSONData(data, to: url)
+            // Update the in-memory pasted document to what was written, refresh the
+            // preview, and leave edit mode. The document remains memory-only.
+            jsonEditing = false
+            jsonEditDirty = false
+            jsonEditValid = true
+            jsonSaveCommand = nil
+            pastedText = text
+            markdown = text
+            jsonSaveNotice = "已存到 \(url.lastPathComponent)。"
+            renderVersion += 1
+            jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
+        } catch {
+            jsonSaveNotice = "儲存失敗：\(error.localizedDescription)"
+        }
+    }
+
+    /// Run the save panel for a pasted document. Uses the injected
+    /// `jsonSavePanelHandler` when one is set; otherwise the default `NSSavePanel`
+    /// (a modal panel pre-filled with `defaultName`, with directory creation enabled),
+    /// exactly as before the seam was introduced.
+    private func runSavePanel(defaultName: String) -> (url: URL?, cancelled: Bool) {
+        if let handler = jsonSavePanelHandler { return handler(defaultName) }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = defaultName
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return (url: nil, cancelled: true)
+        }
+        return (url: url, cancelled: false)
+    }
+
     // UI state
     /// Expanded folders, keyed by path (URL equality is fussy about trailing slashes).
     var expanded: Set<String> = []
@@ -188,6 +399,8 @@ final class Workspace {
         expanded = []
         recentFiles = []
         filter = ""
+        // A new folder abandons any in-progress JSON edit on the previous folder.
+        endJSONEditing()
         selection = nil
         pendingAutoSelect = true
 
@@ -335,6 +548,8 @@ final class Workspace {
     /// no base URL), is not persisted, and does not touch recent files. It is JSON so the
     /// web layer renders it as JSON.
     func submitPastedJSON(_ text: String) {
+        // A new submission abandons any in-progress edit on a previous document.
+        endJSONEditing()
         let id = UUID()
         pastedText = text
         pastedID = id
@@ -352,6 +567,8 @@ final class Workspace {
     /// UUID). No-op when nothing has been pasted yet.
     func selectPastedJSON() {
         guard let text = pastedText, pastedID != nil else { return }
+        // Re-selecting the pasted document abandons any in-progress edit elsewhere.
+        endJSONEditing()
         isPastedSelected = true
         selection = nil
         markdown = text
@@ -442,7 +659,10 @@ final class Workspace {
     // MARK: - File system events
 
     private func handleFileSystemEvents(_ paths: [String]) {
-        if let selection {
+        // While editing, a folder-watch event for the current file must not reload its
+        // content: that would clobber the on-disk source baseline the editor compares
+        // against. The tree rescan below still runs so the sidebar stays fresh.
+        if let selection, !jsonEditing {
             let selectedPath = selection.resolvingSymlinksInPath().path
             let touched = paths.contains { path in
                 path == selection.path || URL(fileURLWithPath: path).resolvingSymlinksInPath().path == selectedPath

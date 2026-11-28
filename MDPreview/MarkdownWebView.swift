@@ -22,10 +22,21 @@ struct MarkdownWebView: NSViewRepresentable {
     let version: Int
     let zoom: Double
     let jsonTreeCommand: Workspace.JSONTreeCommand?
+    /// Whether the current JSON document is in edit mode (drives the editor vs. tree).
+    var jsonEditing: Bool = false
+    var jsonEditCommand: Workspace.JSONEditCommand? = nil
+    var jsonSaveCommand: Workspace.JSONSaveCommand? = nil
     let onLinkClicked: (URL) -> Void
     /// Called with a zoom step (±0.1) when the user does Ctrl + scroll-wheel, so the host
     /// can update its persisted `zoomLevel`. Plain scroll scrolls natively; Shift scrolls horizontally.
     let onZoomBy: (Double) -> Void
+    /// The live JSON editor's state (dirty/valid/error) for the current document. Defaults to a
+    /// no-op so the synthesized memberwise init stays usable for hosts/tests that don't wire the
+    /// editor bridge. Positional args: (documentID, dirty, valid, error).
+    var onJSONEditorState: ((String?, Bool, Bool, String?) -> Void) = { _, _, _, _ in }
+    /// The result of a `requestSave`: `ok` with `text` when valid, else `error`. No-op by default.
+    /// Positional args: (ok, text, error).
+    var onJSONSaveResult: ((Bool, String?, String?) -> Void) = { _, _, _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -35,6 +46,9 @@ struct MarkdownWebView: NSViewRepresentable {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: LocalSchemeHandler.scheme)
         config.userContentController.add(context.coordinator, name: "linkClicked")
+        // The live JSON editor reports state (dirty/valid) and save results back to
+        // the host through this handler; it is a no-op when the editor is absent.
+        config.userContentController.add(context.coordinator, name: "jsonEditor")
 
         let webView = ZoomScrollWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -63,18 +77,28 @@ struct MarkdownWebView: NSViewRepresentable {
         coordinator.onZoomBy = { [weak coordinator] delta in
             coordinator?.parent.onZoomBy(delta)
         }
+        coordinator.onJSONEditorState = { documentID, dirty, valid, error in
+            self.onJSONEditorState(documentID, dirty, valid, error)
+        }
+        coordinator.onJSONSaveResult = { ok, text, error in
+            self.onJSONSaveResult(ok, text, error)
+        }
         coordinator.render(
             fileURL: fileURL,
             markdown: markdown,
             documentKind: documentKind,
             documentID: documentID,
             version: version,
-            jsonTreeCommand: jsonTreeCommand
+            jsonTreeCommand: jsonTreeCommand,
+            jsonEditing: jsonEditing,
+            jsonEditCommand: jsonEditCommand,
+            jsonSaveCommand: jsonSaveCommand
         )
     }
 
     static func dismantleNSView(_ webView: ZoomScrollWebView, coordinator: Coordinator) {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "linkClicked")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "jsonEditor")
     }
 
     // MARK: - Coordinator
@@ -84,13 +108,30 @@ struct MarkdownWebView: NSViewRepresentable {
         var parent: MarkdownWebView
         weak var webView: WKWebView?
         var onZoomBy: ((Double) -> Void)?
+        /// Live JSON editor state + save results reported back from the web layer
+        /// through the `jsonEditor` message channel. No-ops when the editor is absent.
+        /// Positional args: (documentID, dirty, valid, error) / (ok, text, error).
+        var onJSONEditorState: ((String?, Bool, Bool, String?) -> Void)?
+        var onJSONSaveResult: ((Bool, String?, String?) -> Void)?
         let schemeHandler = LocalSchemeHandler()
 
         private var pageLoaded = false
-        private var pending: (url: URL?, markdown: String, kind: Workspace.DocumentKind?, id: Workspace.DocumentID?, version: Int, jsonTreeCommand: Workspace.JSONTreeCommand?)?
+        private var pending: (
+            url: URL?,
+            markdown: String,
+            kind: Workspace.DocumentKind?,
+            id: Workspace.DocumentID?,
+            version: Int,
+            jsonTreeCommand: Workspace.JSONTreeCommand?,
+            jsonEditing: Bool,
+            jsonEditCommand: Workspace.JSONEditCommand?,
+            jsonSaveCommand: Workspace.JSONSaveCommand?
+        )?
         private var renderedDocumentID: String?
         private var renderedVersion = -1
         private var lastJSONTreeCommandID: UUID?
+        private var lastJSONEditCommandID: UUID?
+        private var lastJSONSaveCommandID: UUID?
 
         init(parent: MarkdownWebView) {
             self.parent = parent
@@ -98,8 +139,8 @@ struct MarkdownWebView: NSViewRepresentable {
             schemeHandler.rootURL = parent.rootURL
         }
 
-        func render(fileURL: URL?, markdown: String, documentKind: Workspace.DocumentKind?, documentID: Workspace.DocumentID?, version: Int, jsonTreeCommand: Workspace.JSONTreeCommand?) {
-            pending = (fileURL, markdown, documentKind, documentID, version, jsonTreeCommand)
+        func render(fileURL: URL?, markdown: String, documentKind: Workspace.DocumentKind?, documentID: Workspace.DocumentID?, version: Int, jsonTreeCommand: Workspace.JSONTreeCommand?, jsonEditing: Bool = false, jsonEditCommand: Workspace.JSONEditCommand? = nil, jsonSaveCommand: Workspace.JSONSaveCommand? = nil) {
+            pending = (fileURL, markdown, documentKind, documentID, version, jsonTreeCommand, jsonEditing, jsonEditCommand, jsonSaveCommand)
             flush()
         }
 
@@ -132,6 +173,9 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
                 if kind == "json" {
                     payload["json"] = job.markdown
+                    // Carry the live edit-mode flag so a version-bumped re-render keeps the
+                    // editor (or restores the tree) in sync with native's jsonEditing.
+                    payload["editMode"] = job.jsonEditing
                 } else {
                     payload["markdown"] = job.markdown
                 }
@@ -148,6 +192,26 @@ struct MarkdownWebView: NSViewRepresentable {
                 // Gate on document identity and render version to ensure we target the correct view
                 if cmd.documentID?.payloadString == id && cmd.renderVersion == job.version {
                     webView.evaluateJavaScript("window.MDP?.setJSONTreeExpanded(\(cmd.expanded));", completionHandler: nil)
+                }
+            }
+
+            // Dispatch JSON edit-mode command if the command state changed. Toggling edit
+            // mode does not bump the render version, so it is driven by its own command,
+            // gated on document identity and render version like the tree command.
+            if let cmd = job.jsonEditCommand, cmd.id != self.lastJSONEditCommandID {
+                self.lastJSONEditCommandID = cmd.id
+                if cmd.documentID?.payloadString == id && cmd.renderVersion == job.version {
+                    webView.evaluateJavaScript("window.MDP?.setJSONEdit(\(cmd.editing));", completionHandler: nil)
+                }
+            }
+
+            // Dispatch JSON save command if the command state changed. The web layer
+            // validates first and reports the result back through the `jsonEditor`
+            // handler; native performs the actual file write.
+            if let cmd = job.jsonSaveCommand, cmd.id != self.lastJSONSaveCommandID {
+                self.lastJSONSaveCommandID = cmd.id
+                if cmd.documentID?.payloadString == id && cmd.renderVersion == job.version {
+                    webView.evaluateJavaScript("window.MDP?.requestSave();", completionHandler: nil)
                 }
             }
         }
@@ -180,7 +244,10 @@ struct MarkdownWebView: NSViewRepresentable {
                     parent.documentKind,
                     parent.documentID,
                     parent.version,
-                    parent.jsonTreeCommand
+                    parent.jsonTreeCommand,
+                    parent.jsonEditing,
+                    parent.jsonEditCommand,
+                    parent.jsonSaveCommand
                 )
             }
             flush()
@@ -193,10 +260,33 @@ struct MarkdownWebView: NSViewRepresentable {
 
         func userContentController(_ userContentController: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
-            guard message.name == "linkClicked",
-                  let string = message.body as? String,
-                  let url = URL(string: string) else { return }
-            parent.onLinkClicked(url)
+            switch message.name {
+            case "linkClicked":
+                guard let string = message.body as? String,
+                      let url = URL(string: string) else { return }
+                parent.onLinkClicked(url)
+            case "jsonEditor":
+                // The live JSON editor reports two message kinds over one channel:
+                //   { kind:"state", documentID, dirty, valid, error }  (throttled on change)
+                //   { kind:"save",  documentID, ok, text?, error? }    (on Save)
+                // A host without the handler simply never sends these (no-op by design).
+                guard let dict = message.body as? [String: Any] else { return }
+                let kind = dict["kind"] as? String ?? "state"
+                let payloadID = dict["documentID"] as? String
+                if kind == "save" {
+                    let ok = (dict["ok"] as? Bool) ?? false
+                    let text = ok ? (dict["text"] as? String) : nil
+                    let error = dict["error"] as? String
+                    parent.onJSONSaveResult(ok, text, error)
+                } else {
+                    let dirty = (dict["dirty"] as? Bool) ?? false
+                    let valid = (dict["valid"] as? Bool) ?? true
+                    let error = dict["error"] as? String
+                    parent.onJSONEditorState(payloadID, dirty, valid, error)
+                }
+            default:
+                return
+            }
         }
     }
 }

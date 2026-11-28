@@ -13,6 +13,25 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 200, ideal: 270, max: 450)
         } detail: {
             DetailView(workspace: workspace)
+                // Transient notice for the last JSON save outcome (success or a
+                // refusal/error). Cleared on the next edit action; dismissable by the user.
+                .overlay(alignment: .bottom) {
+                    if let notice = workspace.jsonSaveNotice {
+                        HStack(spacing: 8) {
+                            Text(notice)
+                                .font(.callout)
+                            Spacer()
+                            Button("Dismiss") { workspace.dismissJSONSaveNotice() }
+                                .buttonStyle(.borderless)
+                                .accessibilityIdentifier("jsonSaveNoticeDismiss")
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.thinMaterial, in: Capsule())
+                        .padding(12)
+                        .accessibilityIdentifier("jsonSaveNotice")
+                    }
+                }
         }
         .searchable(text: $workspace.filter, placement: .sidebar, prompt: "Filter files")
         .navigationTitle(workspace.selection?.lastPathComponent ?? workspace.rootURL?.lastPathComponent ?? "MD Preview")
@@ -116,8 +135,17 @@ struct DetailView: View {
                 version: workspace.renderVersion,
                 zoom: workspace.zoomLevel,
                 jsonTreeCommand: workspace.jsonTreeCommand,
+                jsonEditing: workspace.jsonEditing,
+                jsonEditCommand: workspace.jsonEditCommand,
+                jsonSaveCommand: workspace.jsonSaveCommand,
                 onLinkClicked: { workspace.handleLink($0) },
-                onZoomBy: { workspace.zoom(by: $0) }
+                onZoomBy: { workspace.zoom(by: $0) },
+                onJSONEditorState: { docID, dirty, valid, error in
+                    workspace.handleJSONEditorState(documentID: docID, dirty: dirty, valid: valid, error: error)
+                },
+                onJSONSaveResult: { ok, text, error in
+                    workspace.handleJSONSaveResult(ok: ok, text: text, error: error)
+                }
             )
         } else if workspace.rootURL == nil {
             ContentUnavailableView {
@@ -160,8 +188,17 @@ struct DetailView: View {
                     version: workspace.renderVersion,
                     zoom: workspace.zoomLevel,
                     jsonTreeCommand: workspace.jsonTreeCommand,
+                    jsonEditing: workspace.jsonEditing,
+                    jsonEditCommand: workspace.jsonEditCommand,
+                    jsonSaveCommand: workspace.jsonSaveCommand,
                     onLinkClicked: { workspace.handleLink($0) },
-                    onZoomBy: { workspace.zoom(by: $0) }
+                    onZoomBy: { workspace.zoom(by: $0) },
+                    onJSONEditorState: { docID, dirty, valid, error in
+                        workspace.handleJSONEditorState(documentID: docID, dirty: dirty, valid: valid, error: error)
+                    },
+                    onJSONSaveResult: { ok, text, error in
+                        workspace.handleJSONSaveResult(ok: ok, text: text, error: error)
+                    }
                 )
             }
         } else if workspace.isScanning {

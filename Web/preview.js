@@ -241,11 +241,54 @@
       if (expanded) MDPJSONTree.expandAll();
       else MDPJSONTree.collapseAll();
     },
+
+    // Toggle JSON edit mode on the current document. `true` shows the editable
+    // source; `false` discards in-progress edits and restores the tree. No-op when
+    // the editor module is absent (older / non-WKWebView hosts).
+    setJSONEdit(editing) {
+      if (typeof MDPJSONEditor === "undefined") return;
+      if (editing) {
+        MDPJSONEditor.enter(content, {
+          documentID: lastPayload ? lastPayload.documentID : null,
+          source: lastPayload ? (lastPayload.json || "") : ""
+        });
+      } else {
+        // Leave edit mode: tear the editor down and restore the read-only tree
+        // for the current document (a no-op when the current document isn't JSON).
+        MDPJSONEditor.exit();
+        if (lastPayload && lastPayload.kind === "json") {
+          renderJSON(lastPayload.json || "", lastPayload.documentID, undefined, false);
+        }
+      }
+    },
+
+    // Validate the live editor and report the result (and full text when valid) to
+    // the native side via the `jsonEditor` message handler. No-op when the editor
+    // module or a live editor is absent.
+    requestSave() {
+      if (typeof MDPJSONEditor === "undefined") return;
+      MDPJSONEditor.requestSave();
+    }
   };
 
 
-  function renderJSON(source, documentID, onProgress) {
+  function renderJSON(source, documentID, onProgress, editMode) {
     content.textContent = "";
+
+    // Edit mode: show the editable source instead of the (read-only) tree. The
+    // editor and the tree share the `content` host, so only one is live at a time.
+    if (editMode) {
+      if (typeof MDPJSONTree !== "undefined") MDPJSONTree.clearActive();
+      if (typeof MDPJSONEditor !== "undefined") {
+        MDPJSONEditor.enter(content, { documentID: documentID, source: source });
+        return;
+      }
+      showJSONSource(source, "JSON editing is unavailable; showing the original text.");
+      return;
+    }
+    // Leaving edit mode (or a non-edit render) tears down any live editor first so
+    // it does not linger under the tree.
+    if (typeof MDPJSONEditor !== "undefined") MDPJSONEditor.exit();
     if (typeof MDPJSONTree !== "undefined") {
       MDPJSONTree.clearActive();
     }
@@ -378,15 +421,20 @@
         window.scrollTo(targetX, targetY);
       }
 
+      var editMode = !!payload.editMode;
       if (resetScroll) {
-        renderJSON(payload.json || "", payload.documentID, undefined);
+        renderJSON(payload.json || "", payload.documentID, undefined, editMode);
         window.scrollTo(0, 0);
       } else {
-        renderJSON(payload.json || "", payload.documentID, restoreScroll);
+        renderJSON(payload.json || "", payload.documentID, restoreScroll, editMode);
         restoreScroll();
       }
       return;
     }
+
+    // The Markdown branch: tear down any live JSON editor so it can't linger
+    // under the new (non-JSON) content.
+    if (typeof MDPJSONEditor !== "undefined") MDPJSONEditor.exit();
 
     const { frontMatter, body } = splitFrontMatter(payload.markdown || "");
     let html = "";
