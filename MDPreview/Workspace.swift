@@ -188,8 +188,11 @@ final class Workspace {
         /// expand the read boundary; the editor's initial text is exactly this.
         let contentDigest: Data
     }
-    /// The source-file baseline for the current JSON edit. `nil` while not editing
-    /// and for pasted documents, which have no source file to drift from.
+    /// The source-file baseline for the current JSON edit. `nil` while not editing,
+    /// for pasted documents (no source file to drift from), and when the resolved
+    /// source file sits outside the opened folder at edit start: the capture then
+    /// fails closed without reading the external target's metadata, and a later
+    /// pre-save check sees an unavailable baseline.
     private(set) var jsonEditBaseline: JSONEditBaseline?
 
     /// A one-shot request to toggle edit mode in the web layer. Dispatched like
@@ -238,15 +241,23 @@ final class Workspace {
         jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: true)
     }
 
-    /// Capture the source-file baseline for a new JSON edit. File documents always
-    /// get a baseline: the digest is derived from the already-loaded text (no new
-    /// file reads, so no read boundary is expanded and no read can fail). The
-    /// metadata fields degrade to `nil` when the file's attributes cannot be read
-    /// (e.g. the file was removed between selection and edit start) instead of
-    /// aborting the edit. Pasted documents return `nil`.
+    /// Capture the source-file baseline for a new JSON edit. File documents get a
+    /// baseline only while their symlink-resolved source stays inside the opened
+    /// folder: the digest is derived from the already-loaded text (no new file
+    /// reads, so no read boundary is expanded and no read can fail). The metadata
+    /// fields degrade to `nil` when the file's attributes cannot be read (e.g. the
+    /// file was removed between selection and edit start) instead of aborting the
+    /// edit. Returns `nil` — failing closed without touching the target — when no
+    /// folder is open or the resolved source escapes the opened folder (e.g. the
+    /// file was replaced by an escaping symlink after load): reading that target's
+    /// metadata would expand access outside root. Pasted documents return `nil`.
     private func captureJSONEditBaseline() -> JSONEditBaseline? {
         guard !isPastedSelected, let selection else { return nil }
         let resolved = selection.resolvingSymlinksInPath()
+        // Boundary guard, mirroring the JSON read and save paths: if the resolved
+        // source no longer sits inside the opened folder, do not read its metadata.
+        guard let root = rootURL,
+              isDescendant(resolved.path, of: root.resolvingSymlinksInPath().path) else { return nil }
         let keys: Set<URLResourceKey> = [.totalFileSizeKey, .contentModificationDateKey]
         let values = try? resolved.resourceValues(forKeys: keys)
         return JSONEditBaseline(

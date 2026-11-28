@@ -487,6 +487,69 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testEditStartBaselineFailsClosedWhenSelectionBecomesEscapingSymlink() async throws {
+        // D1 follow-up (security): the baseline capture must not read metadata of a
+        // file outside the opened folder. Reachable transition: the selected JSON
+        // file is loaded from inside root, then — before edit start — an external
+        // actor replaces it with a symlink whose target escapes the opened folder.
+        // The selection URL is unchanged, so edit start resolves the symlink to the
+        // external target. The capture must fail closed: no baseline is recorded
+        // (so a later pre-save drift check sees an unavailable baseline and can
+        // refuse the save) and no metadata of the external target (size,
+        // modification date) is exposed.
+        let original = "{\"a\":1}"
+        let external = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".json")
+        let externalBytes = Data(#"{"external":true}"#.utf8)
+        try externalBytes.write(to: external)
+        defer { try? FileManager.default.removeItem(at: external) }
+        // Record the external file's own metadata and keep its size distinct from
+        // the in-root document's, so the test can prove the baseline never read it.
+        let externalMeta = try external.resourceValues(forKeys: [.totalFileSizeKey, .contentModificationDateKey])
+        let externalSize = try XCTUnwrap(externalMeta.totalFileSize)
+        let externalMtime = try XCTUnwrap(externalMeta.contentModificationDate)
+        XCTAssertNotEqual(externalSize, original.utf8.count)
+
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        // Load phase: the in-root regular file loads fine.
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertTrue(workspace.canEditJSON)
+        XCTAssertNil(workspace.jsonEditBaseline)
+
+        // The transition: after load, before edit start, an external actor
+        // replaces the in-root file with a symlink escaping the opened folder.
+        try FileManager.default.removeItem(at: doc)
+        try FileManager.default.createSymbolicLink(at: doc, withDestinationURL: external)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: doc.path), external.path)
+
+        // Edit start: the selection now resolves to the external target.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertEqual(workspace.jsonEditCommand?.editing, true)
+
+        // Fail closed: no baseline is captured for an out-of-boundary source file,
+        // so no metadata of the external target is read or recorded. (The edit
+        // itself still starts; the missing baseline is what a later pre-save check
+        // must treat as a refusal.)
+        XCTAssertNil(workspace.jsonEditBaseline)
+        XCTAssertNotEqual(workspace.jsonEditBaseline?.size, externalSize)
+        XCTAssertNotEqual(workspace.jsonEditBaseline?.modificationDate, externalMtime)
+
+        // The external file was not touched: its bytes are unchanged.
+        XCTAssertEqual(try Data(contentsOf: external), externalBytes)
+
+        // Leaving edit mode keeps the baseline unavailable.
+        workspace.requestJSONEditCancel()
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonEditBaseline)
+    }
+
+    @MainActor
     func testRequestJSONSaveOnlyWhenEditingDirtyAndValid() async throws {
         // C6: `requestJSONSave` emits a one-shot save command only when the live
         // editor is active (editing), reports dirty changes, and the content is
