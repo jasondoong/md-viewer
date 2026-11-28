@@ -338,6 +338,36 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testRequestJSONEditStartSetsStateAndEditingCommand() async throws {
+        // C4: entering edit mode on a valid JSON selection sets the native editing
+        // state and emits a one-shot `editing: true` command whose identity and
+        // render version match the current document.
+        let doc = try write("data.json", "{\"a\":1}")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertTrue(workspace.canEditJSON)
+        // Before starting: no edit state, no pending command.
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonEditCommand)
+        let expectedID = workspace.documentID
+        let expectedVersion = workspace.renderVersion
+        workspace.requestJSONEditStart()
+        // After starting: native state flips to editing and the one-shot command
+        // carries the current document identity and render version.
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertEqual(workspace.jsonEditCommand?.editing, true)
+        XCTAssertEqual(workspace.jsonEditCommand?.documentID, expectedID)
+        XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, expectedVersion)
+        // The command still matches the current document (nothing reloaded in between).
+        XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, workspace.renderVersion)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
