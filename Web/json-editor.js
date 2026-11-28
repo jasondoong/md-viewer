@@ -8,6 +8,9 @@
 //   globalThis.MDPJSONEditor.exit()               // tear down the live editor
 //   globalThis.MDPJSONEditor.requestSave()        // validate + report current text to native
 //   globalThis.MDPJSONEditor.clear(documentID)    // drop stored in-progress text for a doc
+//                                                 // (no host calls it today — the
+//                                                 //  save-success exit clears via
+//                                                 //  exit(); see clear() below)
 //
 // `options` may carry:
 //   { documentID }  stable per-window identity; in-progress text is kept here so an
@@ -304,8 +307,19 @@
       });
     },
 
-    // Drop stored in-progress text for a document identity (after a successful
-    // save) so a later edit starts from the just-written content.
+    // Drop stored in-progress text for a document identity.
+    //
+    // Dead path (plan B11): no host calls this today. The macOS app bridges only
+    // MDP.render / MDP.setJSONEdit / MDP.requestSave, and every edit-mode exit —
+    // including the save-success exit (native replies setJSONEdit(false) after
+    // handleJSONSaveResult(ok:true)) — already deletes the active document's store
+    // entry in exit(). Clearing via clear() as well would be a redundant second
+    // cleanup of the same entry, so it is deliberately NOT wired in.
+    //
+    // Kept as public API so a host can discard a document's in-progress draft
+    // without tearing the editor down (e.g. a dropped identity). It is idempotent,
+    // and calling it after exit() is a safe no-op — both locked in by
+    // test/editor.test.js (B11).
     clear: function (documentID) {
       if (documentID != null) store.delete(documentID);
     },

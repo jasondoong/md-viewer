@@ -1124,6 +1124,180 @@ section("B10. preview.js setJSONEdit routing: true→enter, false→exit+tree re
   delete globalThis.marked;
 }
 
+// B11. clear() semantics: dead-path confirmation + the single-cleanup invariant
+// (plan B11: 「驗證 save 成功流程後 store 對該 documentID 為空（經 exit 達成）；
+// 若確認 clear() 永不被呼叫 → 於註解標記或於 save 成功後補 clear()，二選一，
+// 取最小改動」).
+//
+// Determination (locked in below): no product path calls
+// MDPJSONEditor.clear(). The macOS app bridges only MDP.render /
+// MDP.setJSONEdit / MDP.requestSave (MDPreview/MarkdownWebView.swift), and
+// preview.js never calls clear either. The save-success exit — native
+// handleJSONSaveResult(ok:true) → saveJSON → jsonEditCommand(editing:false) →
+// window.MDP.setJSONEdit(false) — clears the document's store entry via
+// exit(), which deletes the active documentID's entry.
+//
+// Wiring clear() after the save-success exit instead would be a redundant
+// second cleanup of the entry exit() already removed — the plan's stated risk
+// (「避免與 B6 雙重清理造成行為分岔」; D5 「exit()/clear() 只清一次，無雙重
+// 副作用」) — so the minimal change is to document the dead path in
+// Web/json-editor.js (comments only, no behavior change).
+//
+// This section locks in, through the REAL editor + REAL preview.js (a counting
+// proxy over the global MDPJSONEditor, with preview.js re-compiled for real as
+// in B10):
+//   1. the save-success flow (render json → setJSONEdit(true) → dirty edit →
+//      requestSave ok:true full text → setJSONEdit(false)) posts the save
+//      report and then leaves the store empty for that documentID via exit();
+//   2. clear() is called zero times by the flow (the dead path);
+//   3. re-entering the same document with the just-written content reports
+//      dirty:false — no stale dirty draft resurrection;
+//   4. repeat exit() and a host-side clear() after exit are side-effect-free
+//      no-ops — re-entry stays clean (no double-cleanup branch);
+//   5. clear() itself still carries its documented semantics: it removes the
+//      stored in-progress draft for an identity without tearing the live
+//      editor down (B7.1 proves the draft would otherwise survive).
+section("B11. save-success exit clears the store via exit; clear() is uncalled (dead path) and idempotent");
+{
+  const messages = [];
+  globalThis.window.webkit = {
+    messageHandlers: { jsonEditor: { postMessage: (msg) => { messages.push(msg); } } },
+  };
+
+  // Counting proxy over the REAL editor: preview.js resolves MDPJSONEditor
+  // from the global, so the flow runs on the real modules while we observe
+  // whether clear() is ever invoked.
+  const realEditor = globalThis.MDPJSONEditor;
+  const clearCalls = [];
+  let exitCount = 0;
+  globalThis.MDPJSONEditor = {
+    enter: (host, opts) => realEditor.enter(host, opts),
+    exit: () => { exitCount++; return realEditor.exit(); },
+    requestSave: () => realEditor.requestSave(),
+    clear: (id) => { clearCalls.push(id); return realEditor.clear(id); },
+    limits: realEditor.limits,
+  };
+
+  // Tree stub (as B10) so renderJSON's read-only path mounts after the real
+  // parse; the real MDPJSON module (loaded at the top) parses for real.
+  globalThis.MDPJSONTree = {
+    clearActive() {},
+    mount() { return { complete: true }; },
+    expandAll() {},
+    collapseAll() {},
+  };
+
+  // Re-install the load-time stub B10 removed, then re-compile preview.js
+  // (fresh copy; B10 validated the load pattern).
+  globalThis.marked = { use() {}, parse: (md) => "<p>" + String(md) + "</p>" };
+  const previewSrcB11 = fs.readFileSync(path.join(__dirname, "../Web/preview.js"), "utf8");
+  const previewModuleB11 = new Module("preview-b11", null);
+  previewModuleB11._compile(previewSrcB11, path.join(__dirname, "../Web/preview.js"));
+  const MDP = globalThis.window.MDP;
+
+  const id = "b11-doc";
+  const original = '{"a":1}';
+  const saved = '{"a":2}';
+  const contentEl = doc.getElementById("content"); // installed by the B10 section
+
+  // 1) Render the JSON document, enter edit mode (real editor via the proxy),
+  //    make a dirty change, and save: the web layer reports the full text.
+  MDP.render({ kind: "json", json: original, documentID: id, resetScroll: true });
+  MDP.setJSONEdit(true);
+  let ta = contentEl.querySelector(".json-editor-textarea");
+  assert(ta != null, "setJSONEdit(true) injects the real editor into the content host");
+  assert(ta != null && ta.value === original,
+    "editor seeds from the rendered source (got: " + JSON.stringify(ta && ta.value) + ")");
+
+  ta.value = saved;
+  ta.dispatchEvent("input");
+  drainFrames();
+  let last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.dirty === true,
+    "dirty state is reported before save (got: " + JSON.stringify(last) + ")");
+
+  MDP.requestSave();
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "save" && last.ok === true &&
+         last.text === saved && last.documentID === id,
+    "requestSave reports {kind:save, ok:true, full text, documentID} (got: " +
+      JSON.stringify(last) + ")");
+
+  // 2) Native's post-save action: editing:false. The store entry for `id` must
+  //    be cleared via exit(), and clear() must not be involved at all.
+  MDP.setJSONEdit(false);
+  assert(exitCount >= 1,
+    "save-success flow tears the editor down via exit (exit count " + exitCount + ")");
+  assert(clearCalls.length === 0,
+    "save-success flow never calls MDPJSONEditor.clear (dead path; store cleared via exit) (got: " +
+      JSON.stringify(clearCalls) + ")");
+
+  // 3) Native re-renders the just-written content; re-entering edit mode for
+  //    the same document must start from the written content, dirty:false —
+  //    proving the store was emptied (an uncleared entry would report the old
+  //    draft as dirty against the new source).
+  MDP.render({ kind: "json", json: saved, documentID: id, resetScroll: true });
+  MDP.setJSONEdit(true);
+  ta = contentEl.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === saved,
+    "re-enter seeds from the just-written content (got: " + JSON.stringify(ta && ta.value) + ")");
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.dirty === false && last.valid === true &&
+         last.documentID === id,
+    "re-enter reports {dirty:false, valid:true}: the store for the documentID is empty (no stale draft) (got: " +
+      JSON.stringify(last) + ")");
+
+  // 4) Double cleanup is side-effect-free: repeat exits and a host-side
+  //    clear() after exit are no-ops — re-entry stays clean. A host resolves
+  //    MDPJSONEditor from the global (as preview.js does), so these calls go
+  //    through the proxy (the file-scoped MDPJSONEditor const would bypass it).
+  globalThis.MDPJSONEditor.exit();
+  globalThis.MDPJSONEditor.exit();
+  globalThis.MDPJSONEditor.clear(id);
+  assert(clearCalls.length === 1 && clearCalls[0] === id,
+    "the explicit host-side clear is the only clear() call so far (got: " +
+      JSON.stringify(clearCalls) + ")");
+  MDP.setJSONEdit(true);
+  ta = contentEl.querySelector(".json-editor-textarea");
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(ta != null && ta.value === saved,
+    "re-enter after repeat exit + clear is unchanged (got: " + JSON.stringify(ta && ta.value) + ")");
+  assert(last != null && last.kind === "state" && last.dirty === false,
+    "repeat exit + clear after exit cause no state branch (got: " + JSON.stringify(last) + ")");
+  globalThis.MDPJSONEditor.exit();
+
+  // 5) clear() semantics (its documented behavior; no host uses it today): it
+  //    removes the stored in-progress draft for an identity without tearing the
+  //    live editor down; a later re-entry seeds from the source, not the draft
+  //    (B7.1 proves the draft would otherwise survive an identity switch).
+  const host2 = new MockElement("div");
+  const id2 = "b11-clear";
+  const source2 = '{"c":1}';
+  const draft2 = '{"c":2,"draft":true}';
+  globalThis.MDPJSONEditor.enter(host2, { documentID: id2, source: source2 });
+  let ta3 = host2.querySelector(".json-editor-textarea");
+  assert(ta3 != null && ta3.value === source2, "enter seeds the fresh identity from its source");
+  ta3.value = draft2;
+  ta3.dispatchEvent("input");
+  drainFrames(); // commit the draft to the store
+  globalThis.MDPJSONEditor.clear(id2);
+  ta3 = host2.querySelector(".json-editor-textarea");
+  assert(ta3 != null, "clear() does not tear down the live editor (it only drops the stored draft)");
+  globalThis.MDPJSONEditor.exit();
+  globalThis.MDPJSONEditor.enter(host2, { documentID: id2, source: source2 });
+  ta3 = host2.querySelector(".json-editor-textarea");
+  assert(ta3 != null && ta3.value === source2,
+    "clear() removed the stored draft: re-enter seeds from source, not the draft (got: " +
+      JSON.stringify(ta3 && ta3.value) + ")");
+  globalThis.MDPJSONEditor.exit();
+
+  // Restore the real globals for any later sections.
+  globalThis.MDPJSONEditor = realEditor;
+  delete globalThis.MDPJSONTree;
+  delete globalThis.marked;
+  delete globalThis.window.webkit;
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);
