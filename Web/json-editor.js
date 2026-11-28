@@ -85,7 +85,14 @@
 
   function makeEditor(host, doc, documentID, source) {
     var s = store.get(documentID);
-    if (!s || documentID == null) {
+    if (s && documentID != null) {
+      // LRU refresh: Map keeps an existing key at its original insertion
+      // position, so delete + set moves this entry to the most-recently-used
+      // end; when the store later overflows, the head (least recently used)
+      // is the key evicted below.
+      store.delete(documentID);
+      store.set(documentID, s);
+    } else {
       s = { source: source, text: source };
       store.set(documentID, s);
       if (store.size > MAX_STORE) {

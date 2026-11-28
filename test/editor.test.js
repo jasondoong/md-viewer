@@ -8,7 +8,9 @@
 // throwing. Deeper DOM behaviour (textarea value, save routing, etc.) is added
 // in later steps (A2/B*). B7 is locked in as B7.1 (per-documentID draft
 // isolation), B7.2 (32-entry store bound / eviction of the earliest entry),
-// and B7.3 (document of the B6/B7 plan contradiction).
+// B7.3 (document of the B6/B7 plan contradiction), and B7.4 (true LRU
+// eviction: re-entering the oldest id protects it; the next LRU id is
+// evicted on the overflow).
 
 "use strict";
 
@@ -692,6 +694,76 @@ section("B7.3 plan B7 exact scenario: explicit exit discards the draft (B6 seman
     "B7-exact-scenario actual behavior: re-enter the first id after an explicit exit starts " +
       "from source (B6 semantics); plan B7's expected draftA is unsatisfiable without " +
       "weakening B6 / changing exit() behavior (got: " + JSON.stringify(ta && ta.value) + ")");
+
+  MDPJSONEditor.exit();
+}
+
+// B7.4 True LRU eviction (plan B7: 「store 依 documentID 分離 + LRU 上限」).
+// Fill the store with 32 distinct ids (each with a committed draft), access the
+// OLDEST id (re-enter it: its draft comes back and, under LRU, this makes it
+// the most-recently-used entry), then insert a 33rd id. The overflow must evict
+// the NEXT least-recently-used id (the second oldest), while the accessed
+// id's draft is retained. A plain FIFO bound (evicting the first-inserted key)
+// would evict the accessed oldest id instead, which this section rejects.
+//
+// Filling uses fresh ids (b74-*) so that entries left behind by earlier
+// sections are evicted first while filling and the store ends holding exactly
+// the 32 filled ids in insertion order. Each draft is committed via
+// drainFrames() before the next identity switch, because the switch cancels
+// the pending refresh frame. Observation order matters: re-entering the
+// evicted id inserts a fresh entry (evicting the next LRU id), so assert the
+// retained accessed draft first, then the evicted id.
+section("B7.4 LRU eviction: accessing the oldest id protects it; the next least-recently-used id is evicted on overflow");
+{
+  const host = new MockElement("div");
+  const FILL = 32; // MAX_STORE, per Web/json-editor.js
+  const idOf = (i) => "b74-" + i;
+  const sourceOf = (i) => '{"n":' + i + "}";
+  const draftOf = (i) => '{"n":' + i + ',"draft":true}';
+
+  // Fill the store with 32 distinct ids, each with a committed draft.
+  for (let i = 1; i <= FILL; i++) {
+    MDPJSONEditor.enter(host, { documentID: idOf(i), source: sourceOf(i) });
+    const ta = host.querySelector(".json-editor-textarea");
+    assert(ta != null, "enter " + idOf(i) + " injects a textarea");
+    if (ta != null) {
+      ta.value = draftOf(i);
+      ta.dispatchEvent("input");
+      // Commit the draft to the store before the next identity switch.
+      drainFrames();
+    }
+  }
+
+  // Access the oldest id (b74-1): its draft comes back, and under LRU this
+  // access moves it to the most-recently-used end.
+  MDPJSONEditor.enter(host, { documentID: idOf(1), source: sourceOf(1) });
+  let ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === draftOf(1),
+    "accessing the oldest id (b74-1) restores its draft (got: " +
+      JSON.stringify(ta && ta.value) + ")");
+
+  // Insert one more id: the store overflows (33 > 32) and must evict the
+  // least-recently-used entry — b74-2, the next oldest — not b74-1.
+  MDPJSONEditor.enter(host, { documentID: idOf(33), source: sourceOf(33) });
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === sourceOf(33),
+    "b74-33 (new id) is seeded from its source (got: " +
+      JSON.stringify(ta && ta.value) + ")");
+
+  // The accessed draft must have survived the overflow eviction.
+  MDPJSONEditor.enter(host, { documentID: idOf(1), source: sourceOf(1) });
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === draftOf(1),
+    "accessed draft (b74-1) is retained after the overflow eviction (got: " +
+      JSON.stringify(ta && ta.value) + ")");
+
+  // The next least-recently-used id (b74-2) must have been evicted: re-entering
+  // it seeds from source, not the stored draft.
+  MDPJSONEditor.enter(host, { documentID: idOf(2), source: sourceOf(2) });
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === sourceOf(2),
+    "next least-recently-used id (b74-2) was evicted: re-enter seeds from source, " +
+      "not draft (got: " + JSON.stringify(ta && ta.value) + ")");
 
   MDPJSONEditor.exit();
 }
