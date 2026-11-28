@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Observation
 import SwiftUI
 
@@ -54,6 +55,7 @@ final class Workspace {
         // into the next document.
         jsonEditorError = nil
         jsonSaveNotice = nil
+        jsonEditBaseline = nil
     }
 
     /// The kind of the current document, derived from the selection's extension.
@@ -163,6 +165,33 @@ final class Workspace {
     /// Last save outcome shown transiently to the user (success or a refusal/error).
     private(set) var jsonSaveNotice: String?
 
+    /// A snapshot of the source file of the current JSON edit, captured when edit
+    /// mode starts, so a later save can detect external changes made while the
+    /// editor was open (plan D1; the pre-save comparison is a separate step).
+    ///
+    /// The content digest is the authoritative field: an external rewrite can
+    /// preserve both the size and the modification date (especially on
+    /// coarse-resolution filesystems), but not the content hash. Size and
+    /// modification date are kept as cheap, inspectable pre-filters.
+    struct JSONEditBaseline: Equatable {
+        /// The symlink-resolved path of the source file — the same resolution the
+        /// JSON read and save paths use — so the later comparison targets the exact
+        /// file that was read.
+        let resolvedPath: String
+        /// The file size at edit start, when the file's metadata could be read.
+        let size: Int?
+        /// The file modification date at edit start, when the metadata could be read.
+        let modificationDate: Date?
+        /// SHA-256 of the content the editor started from — the loaded document
+        /// text, not a fresh read. Deriving it from already-loaded text means
+        /// capturing the baseline performs no additional file reads and does not
+        /// expand the read boundary; the editor's initial text is exactly this.
+        let contentDigest: Data
+    }
+    /// The source-file baseline for the current JSON edit. `nil` while not editing
+    /// and for pasted documents, which have no source file to drift from.
+    private(set) var jsonEditBaseline: JSONEditBaseline?
+
     /// A one-shot request to toggle edit mode in the web layer. Dispatched like
     /// `jsonTreeCommand`, gated on the current document identity and render version so
     /// it cannot act on a stale document.
@@ -201,9 +230,31 @@ final class Workspace {
 
     func requestJSONEditStart() {
         guard canEditJSON, !jsonEditing else { return }
+        // Record the source-file baseline for later external-change detection.
+        // Pasted documents have no source file, so their baseline stays nil.
+        jsonEditBaseline = captureJSONEditBaseline()
         jsonEditing = true
         jsonSaveNotice = nil
         jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: true)
+    }
+
+    /// Capture the source-file baseline for a new JSON edit. File documents always
+    /// get a baseline: the digest is derived from the already-loaded text (no new
+    /// file reads, so no read boundary is expanded and no read can fail). The
+    /// metadata fields degrade to `nil` when the file's attributes cannot be read
+    /// (e.g. the file was removed between selection and edit start) instead of
+    /// aborting the edit. Pasted documents return `nil`.
+    private func captureJSONEditBaseline() -> JSONEditBaseline? {
+        guard !isPastedSelected, let selection else { return nil }
+        let resolved = selection.resolvingSymlinksInPath()
+        let keys: Set<URLResourceKey> = [.totalFileSizeKey, .contentModificationDateKey]
+        let values = try? resolved.resourceValues(forKeys: keys)
+        return JSONEditBaseline(
+            resolvedPath: resolved.path,
+            size: values?.totalFileSize,
+            modificationDate: values?.contentModificationDate,
+            contentDigest: Data(SHA256.hash(data: Data(markdown.utf8)))
+        )
     }
 
     /// Leave edit mode and discard in-progress edits without writing anything.
@@ -213,6 +264,7 @@ final class Workspace {
         jsonEditDirty = false
         jsonEditValid = true
         jsonSaveNotice = nil
+        jsonEditBaseline = nil
         jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
     }
 
@@ -285,10 +337,13 @@ final class Workspace {
             try Workspace.writeJSONData(data, to: resolved)
             // Reload from disk so the tree reflects the saved content, then leave edit
             // mode and clear the web editor's in-progress text for this identity.
+            // The baseline belongs to the edit session, so it goes with it (a failed
+            // save keeps the baseline so the user can retry with the same snapshot).
             jsonEditing = false
             jsonEditDirty = false
             jsonEditValid = true
             jsonSaveCommand = nil
+            jsonEditBaseline = nil
             loadContent(of: selection)
             jsonSaveNotice = "已儲存 \(resolved.lastPathComponent)。"
             jsonEditCommand = JSONEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)

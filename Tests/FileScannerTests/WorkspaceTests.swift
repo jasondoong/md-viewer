@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import FileScannerCore
@@ -407,6 +408,82 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
         XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, workspace.renderVersion)
         XCTAssertTrue(workspace.jsonEditing)
+    }
+
+    @MainActor
+    func testEditStartCapturesFileBaselineAndPastedNil() async throws {
+        // D1: entering JSON edit mode records a source-file baseline for later
+        // external-change detection: the symlink-resolved path, size, modification
+        // date, and — as the authoritative field — a content digest (SHA-256 of the
+        // loaded text), which catches rewrites that preserve size and, on
+        // coarse-resolution filesystems, even the modification date. A pasted
+        // document has no source file, so its baseline is nil. A failed metadata
+        // read degrades the baseline (no metadata) instead of aborting the edit.
+        let original = "{\"a\":1}"
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.jsonEditBaseline)
+
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        let baseline = try XCTUnwrap(workspace.jsonEditBaseline)
+
+        // The baseline targets the symlink-resolved source file.
+        let resolved = doc.resolvingSymlinksInPath()
+        XCTAssertEqual(baseline.resolvedPath, resolved.path)
+
+        // Size and modification date match the file on disk at edit start.
+        let onDisk = try resolved.resourceValues(forKeys: [.totalFileSizeKey, .contentModificationDateKey])
+        XCTAssertEqual(baseline.size, onDisk.totalFileSize)
+        XCTAssertEqual(baseline.modificationDate, onDisk.contentModificationDate)
+
+        // The content digest is the SHA-256 of the content the editor started from
+        // (the loaded text). It detects a same-size external rewrite: the size is
+        // unchanged after the rewrite, but the digest differs.
+        XCTAssertEqual(baseline.contentDigest, Data(SHA256.hash(data: Data(original.utf8))))
+        let sameSizeRewrite = "{\"a\":2}"
+        XCTAssertEqual(sameSizeRewrite.utf8.count, original.utf8.count)
+        try Data(sameSizeRewrite.utf8).write(to: doc)
+        let afterRewrite = try resolved.resourceValues(forKeys: [.totalFileSizeKey, .contentModificationDateKey])
+        XCTAssertEqual(afterRewrite.totalFileSize, baseline.size)
+        XCTAssertNotEqual(baseline.contentDigest, Data(SHA256.hash(data: Data(sameSizeRewrite.utf8))))
+        // Restore the original bytes so the later phases start from a known state.
+        try Data(original.utf8).write(to: doc)
+
+        // Leaving edit mode releases the baseline (no stale snapshot lingers).
+        workspace.requestJSONEditCancel()
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonEditBaseline)
+
+        // Pasted document: edit start succeeds but the baseline stays nil — there
+        // is no source file for it to drift from.
+        workspace.submitPastedJSON("{\"p\":1}")
+        XCTAssertTrue(workspace.isPastedSelected)
+        XCTAssertNil(workspace.jsonEditBaseline)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonEditBaseline)
+        workspace.requestJSONEditCancel()
+        XCTAssertNil(workspace.jsonEditBaseline)
+
+        // Read errors degrade safely: the source file removed between selection
+        // and edit start still allows the edit to start; the baseline falls back
+        // to the content digest without metadata.
+        let gone = try write("gone.json", "{\"c\":1}")
+        workspace.select(gone)
+        XCTAssertEqual(workspace.markdown, "{\"c\":1}")
+        try FileManager.default.removeItem(at: gone)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        let degraded = try XCTUnwrap(workspace.jsonEditBaseline)
+        XCTAssertEqual(degraded.resolvedPath, gone.resolvingSymlinksInPath().path)
+        XCTAssertNil(degraded.size)
+        XCTAssertNil(degraded.modificationDate)
+        XCTAssertEqual(degraded.contentDigest, Data(SHA256.hash(data: Data("{\"c\":1}".utf8))))
     }
 
     @MainActor
