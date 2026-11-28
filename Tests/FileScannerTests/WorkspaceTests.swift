@@ -763,6 +763,146 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenFolderDiscardsInprogressEdit() async throws {
+        // C13(a): opening another folder while a file (A) is in edit mode with a
+        // dirty draft abandons the edit: the native editing state resets (including
+        // the documented-nil editor error and any transient save notice), the new
+        // folder's content loads, and nothing is written — A's bytes on disk stay
+        // unchanged.
+        let a = try write("a.json", "{\"a\":1}")
+        let aBytes = try Data(contentsOf: a)
+        let note = try write("other/note.md", "note")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Enter edit mode on A and simulate the web editor reporting a dirty draft.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .json)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // Open another folder: the in-progress edit on A is discarded and the new
+        // folder's file loads.
+        workspace.open(folder: root.appendingPathComponent("other"))
+        try await waitForScan(workspace)
+        XCTAssertEqual(workspace.rootURL?.lastPathComponent, "other")
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "note.md")
+        XCTAssertEqual(workspace.markdown, "note")
+
+        // Native editing state fully reset.
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+        XCTAssertNil(workspace.jsonSaveNotice)
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+    }
+
+    @MainActor
+    func testSubmitPastedJSONDiscardsInprogressEdit() async throws {
+        // C13(b): submitting a new pasted JSON document while a file (A) is in edit
+        // mode with a dirty draft abandons the edit: the native editing state
+        // resets, the pasted document becomes the active one (fresh identity,
+        // in-memory only), and nothing is written — A's bytes on disk stay
+        // unchanged.
+        let a = try write("a.json", "{\"a\":1}")
+        let aBytes = try Data(contentsOf: a)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Enter edit mode on A and simulate the web editor reporting a dirty draft.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .json)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // Submit a new pasted document: the in-progress edit on A is discarded.
+        workspace.submitPastedJSON("{\"p\":1}")
+
+        // Native editing state fully reset.
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+        XCTAssertNil(workspace.jsonSaveNotice)
+
+        // The pasted document is now the active one, served from memory under a
+        // fresh identity, without touching the file selection or recents.
+        XCTAssertTrue(workspace.isPastedSelected)
+        XCTAssertNil(workspace.selection)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertEqual(workspace.markdown, "{\"p\":1}")
+        switch workspace.documentID {
+        case .pasted: break
+        default: XCTFail("Expected the pasted document identity")
+        }
+        XCTAssertEqual(workspace.recentFiles.map(\.lastPathComponent), ["a.json"])
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+    }
+
+    @MainActor
+    func testSelectPastedJSONDiscardsInprogressEdit() async throws {
+        // C13(c): re-selecting the window's most recent pasted document while a file
+        // (A) is in edit mode with a dirty draft abandons the edit: the native
+        // editing state resets, the pasted document becomes active again (keeping
+        // its identity), and nothing is written — A's bytes on disk stay unchanged.
+        let a = try write("a.json", "{\"a\":1}")
+        let aBytes = try Data(contentsOf: a)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // A pasted document exists in this window first, so re-selecting it is valid.
+        workspace.submitPastedJSON("{\"p\":1}")
+        let pasteID = workspace.documentID
+        XCTAssertNotNil(pasteID)
+
+        // Switch back to A and enter edit mode with a dirty draft.
+        workspace.select(a)
+        XCTAssertFalse(workspace.isPastedSelected)
+        XCTAssertEqual(workspace.documentKind, .json)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // Re-select the pasted document: the in-progress edit on A is discarded.
+        workspace.selectPastedJSON()
+
+        // Native editing state fully reset.
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+        XCTAssertNil(workspace.jsonSaveNotice)
+
+        // The pasted document is active again with its original identity kept.
+        XCTAssertTrue(workspace.isPastedSelected)
+        XCTAssertNil(workspace.selection)
+        XCTAssertEqual(workspace.documentID, pasteID)
+        XCTAssertEqual(workspace.markdown, "{\"p\":1}")
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
