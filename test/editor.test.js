@@ -45,6 +45,40 @@ class ClassList {
   get length() { return this._set.size; }
 }
 
+// ---- Realistic innerHTML serialization (mock) ---------------------------
+// Subset of the browser HTML serialization algorithm, enough for the editor's
+// DOM (div/button/textarea + text nodes) and for the B8 security controls:
+//   - text nodes escape & < > (so markup inside a text node is inert data);
+//   - attribute values escape & " >;
+//   - raw-text elements (<script>/<style>) serialize their content verbatim;
+//   - form-control `value` set through the IDL property is NOT serialized: as
+//     in a real browser, a <textarea> assigned via `.value` has no DOM content
+//     and its innerHTML/outerHTML show no value.
+function escapeTextNode(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function escapeAttrValue(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/>/g, "&gt;");
+}
+const VOID_TAGS = new Set(["area","base","br","col","embed","hr","img","input","link","meta","source","track","wbr"]);
+const RAW_TEXT_TAGS = new Set(["script","style"]);
+function serializeNode(node) {
+  if (node.nodeType === 3) return escapeTextNode(node._text);
+  const tag = node.tagName.toLowerCase();
+  let out = "<" + tag;
+  for (const name in node._attributes) {
+    out += " " + name + '="' + escapeAttrValue(node._attributes[name]) + '"';
+  }
+  out += ">";
+  if (RAW_TEXT_TAGS.has(tag)) {
+    out += node._children.filter(c => c.nodeType === 3).map(c => c._text).join("");
+  } else {
+    out += node._children.map(serializeNode).join("");
+  }
+  if (!VOID_TAGS.has(tag)) out += "</" + tag + ">";
+  return out;
+}
+
 class MockElement {
   constructor(tag) {
     this.nodeType = 1;
@@ -92,6 +126,11 @@ class MockElement {
     this._children = [];
     if (v) this._children.push(new TextNode(v));
   }
+
+  // Browser-compatible serialization of this element's content (see the
+  // helpers above). Used by the B8 XSS gate to prove the payload never becomes
+  // live markup inside the editor's host.
+  get innerHTML() { return this._children.map(serializeNode).join(""); }
 
   appendChild(child) {
     child._parent = this;
@@ -766,6 +805,131 @@ section("B7.4 LRU eviction: accessing the oldest id protects it; the next least-
       "not draft (got: " + JSON.stringify(ta && ta.value) + ")");
 
   MDPJSONEditor.exit();
+}
+
+// B8. SECURITY GATE (plan B8, XSS — do not weaken): a JSON string containing
+// <script> markup must remain inert plain textarea text. After enter with the
+// XSS payload as source:
+//   1. the textarea holds the payload verbatim as its `value` (data, never
+//      DOM content: a .value-set textarea serializes without it, as in a real
+//      browser);
+//   2. no SCRIPT element exists anywhere in the host subtree — the editor
+//      builds only createElement/textNode DOM, never parsing the payload
+//      through marked / innerHTML;
+//   3. host.innerHTML carries no raw <script> markup and no part of the
+//      payload: this is the plan's "escaped text or equivalent" — in a real
+//      DOM the payload would appear escaped (&lt;script&gt;) only if present
+//      as a text node, and raw only if a live script element existed;
+//      neither occurs, so the payload is inert wherever it appears;
+//   4. the payload never executes: window.__HACK stays undefined;
+//   5. the status element contains exactly one text node created through
+//      doc.createTextNode (no element children, no parsed markup), so status
+//      messages are data, never HTML.
+// The controls first prove the serializer is not vacuous: a real SCRIPT
+// element serializes as raw <script>…</script>, while the same payload as a
+// text node serializes escaped and creates no elements. These are the same
+// invariants a real browser DOM exposes, so the section is browser-compatible.
+section("B8. XSS: <script> in a JSON string stays inert textarea text; status is a text node; no execution");
+{
+  const payload = '{"x":"<script>window.__HACK=1</script>"}';
+
+  // Control 1: a real SCRIPT element serializes with raw <script> markup
+  // (raw-text element, exactly as in a real browser), so the innerHTML
+  // assertions below can detect live markup injection.
+  const scratch = doc.createElement("div");
+  const rawScript = doc.createElement("script");
+  rawScript.appendChild(doc.createTextNode("window.__HACK=1"));
+  scratch.appendChild(rawScript);
+  assert(scratch.innerHTML.includes("<script>"),
+    "control: a real SCRIPT element serializes with raw <script> markup (got: " + scratch.innerHTML + ")");
+
+  // Control 2: the same payload as a TEXT node serializes escaped and creates
+  // no elements — inert data, never markup.
+  scratch.removeChild(rawScript);
+  scratch.appendChild(doc.createTextNode(payload));
+  assert(scratch.innerHTML.includes("&lt;script&gt;"),
+    "control: payload as a text node serializes escaped as &lt;script&gt; (got: " + scratch.innerHTML + ")");
+  assert(scratch.innerHTML.indexOf("<script>") === -1,
+    "control: escaped text-node payload contains no raw <script> markup (got: " + scratch.innerHTML + ")");
+  assert(scratch.children.length === 0,
+    "control: text-node payload creates no elements");
+
+  // Canary precondition: nothing has executed before enter.
+  assert(globalThis.window.__HACK === undefined,
+    "precondition: window.__HACK is undefined before enter");
+
+  const host = new MockElement("div");
+  const createdTextNodes = [];
+  const origCreateTextNode = doc.createTextNode.bind(doc);
+  doc.createTextNode = (t) => {
+    const n = origCreateTextNode(t);
+    createdTextNodes.push(n);
+    return n;
+  };
+
+  try {
+    const ctrl = MDPJSONEditor.enter(host, { documentID: "b8", source: payload });
+    assert(ctrl != null, "enter returns a controller");
+
+    // 1) The payload stays inert plain textarea text, verbatim; the textarea
+    //    carries no DOM content of its own.
+    const ta = host.querySelector(".json-editor-textarea");
+    assert(ta != null, "host contains .json-editor-textarea");
+    assert(ta != null && ta.value === payload,
+      "textarea value equals the payload source verbatim (plain text) (got: " +
+        JSON.stringify(ta && ta.value) + ")");
+    assert(ta != null && ta.innerHTML === "",
+      "textarea has no DOM content: the payload lives only in its value property (got: " +
+        JSON.stringify(ta && ta.innerHTML) + ")");
+
+    // 2) No SCRIPT element anywhere in the host subtree.
+    const findByTag = (node, tag) => {
+      for (const c of node._children) {
+        if (c.nodeType !== 1) continue;
+        if (c.tagName === tag) return c;
+        const f = findByTag(c, tag);
+        if (f) return f;
+      }
+      return null;
+    };
+    assert(findByTag(host, "SCRIPT") == null,
+      "no SCRIPT element exists anywhere in the host subtree");
+
+    // 3) host.innerHTML: no raw <script> markup, and no part of the payload —
+    //    the payload never becomes DOM markup (escaped or otherwise).
+    assert(typeof host.innerHTML === "string" && host.innerHTML.length > 0,
+      "host.innerHTML serializes the editor DOM (got: " + JSON.stringify(host.innerHTML) + ")");
+    assert(host.innerHTML.indexOf("<script>") === -1,
+      "host.innerHTML contains no raw <script> markup (got: " + host.innerHTML + ")");
+    assert(host.innerHTML.indexOf("window.__HACK") === -1,
+      "host.innerHTML contains no part of the payload (got: " + host.innerHTML + ")");
+
+    // 4) No execution, even after the rAF-throttled state report has run.
+    drainFrames();
+    assert(globalThis.window.__HACK === undefined,
+      "window.__HACK is undefined after enter (+rAF drain): the payload did not execute");
+
+    // 5) Status uses a safe text node: no element children, exactly one text
+    //    node, created through doc.createTextNode, holding the plain message.
+    const status = host.querySelector(".json-editor-status");
+    assert(status != null, "host contains .json-editor-status");
+    assert(status != null && status.children.length === 0,
+      "status has no element children (markup in a status message can never create elements) (got " +
+        (status ? status.children.length : "n/a") + " element(s))");
+    assert(status != null && status._children.length === 1 && status._children[0].nodeType === 3,
+      "status holds exactly one text node (got " + (status ? status._children.length : "n/a") + " child node(s))");
+    const statusText = status != null ? status.textContent : "";
+    assert(statusText === "Valid JSON",
+      "status text is the plain validity message (got: " + JSON.stringify(statusText) + ")");
+    assert(status != null && createdTextNodes.some(n => status._children.includes(n)),
+      "the status text node was created through doc.createTextNode (not innerHTML)");
+  } finally {
+    doc.createTextNode = origCreateTextNode;
+  }
+
+  MDPJSONEditor.exit();
+  assert(globalThis.window.__HACK === undefined,
+    "window.__HACK is still undefined after exit");
 }
 
 // ---- Summary -----------------------------------------------------------
