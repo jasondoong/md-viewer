@@ -368,6 +368,48 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testRequestJSONEditStartIsIdempotentAndNonJSONNoop() async throws {
+        // C5: `requestJSONEditStart` is idempotent while editing — repeated calls do
+        // not emit a new command or change its id — and it is a no-op for a non-JSON
+        // document.
+        let md = try write("README.md", "# hello")
+        let doc = try write("data.json", "{\"a\":1}")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Non-JSON selection: start is a no-op (no edit state, no command).
+        workspace.select(md)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertFalse(workspace.canEditJSON)
+        workspace.requestJSONEditStart()
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonEditCommand)
+
+        // JSON selection: the first call starts editing and emits one command.
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        let first = workspace.jsonEditCommand
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first?.editing, true)
+        XCTAssertEqual(first?.documentID, workspace.documentID)
+        XCTAssertEqual(first?.renderVersion, workspace.renderVersion)
+
+        // Repeated calls while editing: the same command (same id) is preserved; no
+        // new command is emitted.
+        workspace.requestJSONEditStart()
+        workspace.requestJSONEditStart()
+        XCTAssertEqual(workspace.jsonEditCommand, first)
+        XCTAssertEqual(workspace.jsonEditCommand?.id, first?.id)
+        XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, workspace.renderVersion)
+        XCTAssertTrue(workspace.jsonEditing)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
