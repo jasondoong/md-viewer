@@ -854,6 +854,226 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testSaveRefusesBaselineDriftAndKeepsEditing() async throws {
+        // D2: before writing, a file save must prove the source is unchanged since
+        // edit start by comparing a fresh, bounded read of the current on-disk
+        // content against the edit-start baseline digest. Every form of drift — an
+        // external rewrite (even a same-size rewrite with the modification date
+        // restored), a missing or unreadable file, a changed resolved path, or
+        // growth beyond the editor text limit — refuses the save without writing;
+        // the editing session and the baseline are preserved so the user can retry
+        // or cancel, and no reload/render happens. The unchanged-file happy path
+        // stays covered by C10.
+        let original = "{\"a\":1}"
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.markdown, original)
+        let payloadID = try XCTUnwrap(workspace.documentID).payloadString
+        let versionBefore = workspace.renderVersion
+
+        // Enter edit mode with a captured baseline and report dirty+valid, as the
+        // web editor would.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        let baseline = try XCTUnwrap(workspace.jsonEditBaseline)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // Drive one save attempt and return the command that was pending when the
+        // result arrived, so each phase can assert the refused save is not
+        // re-emitted or cleared.
+        let driveSave: () -> Workspace.JSONSaveCommand? = {
+            workspace.requestJSONSave()
+            let pending = workspace.jsonSaveCommand
+            XCTAssertNotNil(pending)
+            workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+            return pending
+        }
+        // The shared refusal assertions: drift notice, editing session and baseline
+        // preserved, content not reloaded, no render advance.
+        let assertRefused: () -> Void = {
+            XCTAssertEqual(workspace.jsonSaveNotice, "檔案在編輯期間被外部修改，已取消儲存。")
+            XCTAssertTrue(workspace.jsonEditing)
+            XCTAssertTrue(workspace.jsonEditDirty)
+            XCTAssertTrue(workspace.jsonEditValid)
+            XCTAssertEqual(workspace.jsonEditBaseline, baseline)
+            XCTAssertEqual(workspace.markdown, original)
+            XCTAssertNil(workspace.loadError)
+            XCTAssertEqual(workspace.renderVersion, versionBefore)
+        }
+
+        // Phase 1: an external rewrite with different content (and size) while
+        // editing. The save is refused and nothing is written.
+        let rewritten = "{\"b\":999}"
+        try Data(rewritten.utf8).write(to: doc)
+        let pending1 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try Data(contentsOf: doc), Data(rewritten.utf8))
+        XCTAssertEqual(workspace.jsonSaveCommand, pending1)
+
+        // Phase 2: the hard case — a same-size external rewrite with the
+        // modification date restored. Size is unchanged and the mtime is set back
+        // to the original (the restoration is exact to the filesystem's second
+        // granularity), so any size/mtime-based check considers the file
+        // unchanged; only the content digest detects it, and the save must still
+        // be refused.
+        let sameSize = "{\"a\":2}"
+        XCTAssertEqual(sameSize.utf8.count, original.utf8.count)
+        try Data(original.utf8).write(to: doc)
+        // Path-based reads: URL.resourceValues caches per URL instance, so the
+        // before/after state is read fresh by path.
+        let mtime = try XCTUnwrap(
+            (try FileManager.default.attributesOfItem(atPath: doc.path))[.modificationDate] as? Date)
+        try Data(sameSize.utf8).write(to: doc)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: doc.path)
+        let after = try FileManager.default.attributesOfItem(atPath: doc.path)
+        XCTAssertEqual(after[.size] as? Int, original.utf8.count)
+        // The restored mtime is indistinguishable from the original at the
+        // filesystem's resolution (same second).
+        let afterMtime = try XCTUnwrap(after[.modificationDate] as? Date)
+        XCTAssertEqual(afterMtime.timeIntervalSince(mtime).magnitude, 0,
+                       accuracy: 1.0)
+        let pending2 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try Data(contentsOf: doc), Data(sameSize.utf8))
+        XCTAssertEqual(workspace.jsonSaveCommand, pending2)
+
+        // Phase 3: the source file is deleted while editing. The save is refused
+        // before any write, so the file is not recreated, and the session is kept.
+        try FileManager.default.removeItem(at: doc)
+        let pending3 = driveSave()
+        assertRefused()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: doc.path))
+        XCTAssertEqual(workspace.jsonSaveCommand, pending3)
+
+        // Phase 4: the source path is replaced by a symlink to a different
+        // in-root file. The save boundary check still passes, but the resolved
+        // path no longer matches the baseline's, so the save is refused and the
+        // symlinked-to file is not written.
+        let other = try write("other.json", "{\"other\":true}")
+        let otherBytes = try Data(contentsOf: other)
+        try FileManager.default.createSymbolicLink(at: doc, withDestinationURL: other)
+        let pending4 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try Data(contentsOf: other), otherBytes)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: doc.path), other.path)
+        XCTAssertEqual(workspace.jsonSaveCommand, pending4)
+
+        // Phase 5: the source grows beyond the editor text limit. The bounded
+        // pre-save read cannot equal the editor's text, so the save is refused
+        // without reading (or writing) past the limit.
+        let oversizedSize = Workspace.editorTextLimit + 1
+        try FileManager.default.removeItem(at: doc)
+        try Data(repeating: 0x20, count: oversizedSize).write(to: doc)
+        let pending5 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: doc.path)[.size] as? Int,
+                       oversizedSize)
+        XCTAssertEqual(workspace.jsonSaveCommand, pending5)
+    }
+
+    @MainActor
+    func testSaveRefusesWhenBaselineMissingAfterEscapingEditStart() async throws {
+        // D2 (missing-baseline path): the edit started while the selected source
+        // already escaped the opened folder, so the baseline capture failed closed
+        // (D1 follow-up) and no baseline exists. While editing, an external actor
+        // then replaces the escaping symlink with a regular in-root file, so the
+        // save boundary check now passes — but with no baseline to compare
+        // against, the save must still be refused: drift cannot be verified.
+        // Nothing is written and the editing session is preserved.
+        let original = "{\"a\":1}"
+        let external = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".json")
+        let externalBytes = Data(#"{"external":true}"#.utf8)
+        try externalBytes.write(to: external)
+        defer { try? FileManager.default.removeItem(at: external) }
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.markdown, original)
+        let payloadID = try XCTUnwrap(workspace.documentID).payloadString
+        let versionBefore = workspace.renderVersion
+
+        // Replace the in-root file with an escaping symlink, then start the edit:
+        // the capture fails closed and no baseline is recorded.
+        try FileManager.default.removeItem(at: doc)
+        try FileManager.default.createSymbolicLink(at: doc, withDestinationURL: external)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertNil(workspace.jsonEditBaseline)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // While editing, an external actor replaces the escaping symlink with a
+        // regular in-root file. The resolved path now sits inside the opened
+        // folder, so only the missing baseline stands between the write and the
+        // source.
+        let inRootBytes = Data(#"{"x":1}"#.utf8)
+        try FileManager.default.removeItem(at: doc)
+        try inRootBytes.write(to: doc)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: doc.path))
+
+        workspace.requestJSONSave()
+        let pending = workspace.jsonSaveCommand
+        XCTAssertNotNil(pending)
+        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+
+        // Refused because the edit-start baseline is unavailable.
+        XCTAssertEqual(workspace.jsonSaveNotice, "無法驗證檔案在編輯期間未被外部修改，已取消儲存。")
+        XCTAssertEqual(workspace.jsonSaveCommand, pending)
+
+        // Nothing was written: the in-root file keeps the bytes the external
+        // actor placed there.
+        XCTAssertEqual(try Data(contentsOf: doc), inRootBytes)
+
+        // The editing session is preserved (retry or cancel), with no baseline and
+        // no reload/render.
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditBaseline)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+    }
+
+    @MainActor
+    func testPreSaveDigestFailsClosedOnMidReadError() throws {
+        // D2 fail-closed: a read error mid-way (not EOF) must produce a nil
+        // digest, even when the bytes read before the error are exactly the
+        // content the baseline digests. Digesting the partial read would claim
+        // "unchanged" and let the save through. The reader seam only replaces
+        // how bytes are obtained (same already-resolved URL, same cap), so it
+        // does not expand the read boundary.
+        let content = "{\"a\":1}"
+        let doc = try write("data.json", content)
+        let baseline = try XCTUnwrap(Workspace.currentContentDigest(of: doc))
+        let bytes = Array(try Data(contentsOf: doc))
+
+        // The reader serves exactly the current (baseline-matching) bytes and
+        // then hits a read error: the partial read is indistinguishable from an
+        // unchanged source.
+        XCTAssertNil(
+            Workspace.currentContentDigest(
+                of: doc,
+                reader: ScriptedSourceReader(serving: bytes, errorWhenExhausted: true)),
+            "a mid-read error must fail closed (nil), not digest the partial bytes")
+
+        // Control: the same bytes read to completion digest to the baseline, so
+        // what fails above is the error path, not the seam.
+        XCTAssertEqual(
+            try XCTUnwrap(Workspace.currentContentDigest(
+                of: doc,
+                reader: ScriptedSourceReader(serving: bytes, errorWhenExhausted: false))),
+            baseline)
+    }
+
+    @MainActor
     func testSelectingAnotherFileDiscardsInprogressEdit() async throws {
         // C12: unsaved changes are discarded (silently, per SPEC) when the active
         // document changes: selecting B while A is in edit mode with a dirty,
@@ -1134,4 +1354,30 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(before, try FileManager.default.contentsOfDirectory(atPath: dir.path))
     }
 
+}
+
+/// Test seam for `Workspace.currentContentDigest`'s `reader:` parameter: serves
+/// `bytes` across successive reads; when exhausted it either reports EOF (empty
+/// read) or throws (simulating a mid-read I/O error after a partial read).
+private final class ScriptedSourceReader: Workspace.JSONSourceReading {
+    private let bytes: [UInt8]
+    private var position = 0
+    private let errorWhenExhausted: Bool
+
+    init(serving bytes: [UInt8], errorWhenExhausted: Bool) {
+        self.bytes = bytes
+        self.errorWhenExhausted = errorWhenExhausted
+    }
+
+    func read(upTo count: Int) throws -> Data {
+        guard position < bytes.count else {
+            if errorWhenExhausted { throw CocoaError(.fileReadUnknown) }
+            return Data()
+        }
+        let end = min(position + count, bytes.count)
+        defer { position = end }
+        return Data(bytes[position..<end])
+    }
+
+    func close() {}
 }

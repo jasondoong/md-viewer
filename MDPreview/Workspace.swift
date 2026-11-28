@@ -344,6 +344,25 @@ final class Workspace {
             jsonSaveNotice = "已拒絕儲存：目標位於目前資料夾外。"
             return
         }
+        // D2: before writing, prove the source is exactly the file the editor started
+        // from: the edit-start baseline must exist, the symlink-resolved path must be
+        // unchanged, and a fresh — bounded — read of the current on-disk content must
+        // digest to the baseline digest. An external rewrite (even a same-size rewrite
+        // with the mtime restored), a missing or unreadable file, growth beyond the
+        // editor limit, or a changed resolved path all refuse the save; the order is
+        // compare → write → reload → clear baseline, so a just-written save can never
+        // be misread as drift. The editing session and the baseline are preserved on
+        // refusal so the user can retry or cancel.
+        switch verifySourceBeforeWrite(resolved: resolved) {
+        case .unchanged:
+            break
+        case .noBaseline:
+            jsonSaveNotice = "無法驗證檔案在編輯期間未被外部修改，已取消儲存。"
+            return
+        case .externallyChanged:
+            jsonSaveNotice = "檔案在編輯期間被外部修改，已取消儲存。"
+            return
+        }
         do {
             try Workspace.writeJSONData(data, to: resolved)
             // Reload from disk so the tree reflects the saved content, then leave edit
@@ -361,6 +380,108 @@ final class Workspace {
         } catch {
             jsonSaveNotice = "儲存失敗：\(error.localizedDescription)"
         }
+    }
+
+    /// The outcome of the pre-save source check (plan D2) that compares the current
+    /// on-disk source against the edit-start baseline before any write.
+    private enum SourceCheck {
+        /// The source is exactly the file the editor started from.
+        case unchanged
+        /// No baseline was captured at edit start (e.g. the source already escaped
+        /// the opened folder then), so drift cannot be verified.
+        case noBaseline
+        /// The source changed externally: the resolved path no longer matches the
+        /// baseline, the content digest differs (covering same-size and
+        /// restored-mtime rewrites), the file is missing or unreadable, or the
+        /// content grew beyond the editor text limit.
+        case externallyChanged
+    }
+
+    /// Compare the current on-disk source (already symlink-resolved and verified
+    /// inside the opened folder by the caller) against the edit-start baseline.
+    private func verifySourceBeforeWrite(resolved: URL) -> SourceCheck {
+        guard let baseline = jsonEditBaseline else { return .noBaseline }
+        guard baseline.resolvedPath == resolved.path else { return .externallyChanged }
+        guard let digest = Self.currentContentDigest(of: resolved) else { return .externallyChanged }
+        return digest == baseline.contentDigest ? .unchanged : .externallyChanged
+    }
+
+    /// A sequential reader over the pre-save drift check's source file (plan D2).
+    /// Production reads via `FileHandleSourceReader`; the seam exists so the
+    /// fail-closed path — a read error mid-way must refuse the save even when the
+    /// bytes read so far digest to the baseline — is testable without forcing a
+    /// real I/O error. The seam only replaces how bytes are obtained: the same
+    /// already-resolved URL and the same `editorTextLimit` bound apply, so it
+    /// does not expand the read boundary.
+    protocol JSONSourceReading {
+        /// Reads up to `count` more bytes; an empty result is EOF.
+        func read(upTo count: Int) throws -> Data
+        /// Releases the underlying resource.
+        func close()
+    }
+
+    private struct FileHandleSourceReader: JSONSourceReading {
+        private let handle: FileHandle
+        init(url: URL) throws {
+            handle = try FileHandle(forReadingFrom: url)
+        }
+        func read(upTo count: Int) throws -> Data {
+            // `read(upToCount:)` returns nil at EOF and throws on an I/O error;
+            // map EOF to the empty (EOF) result and propagate the error.
+            (try handle.read(upToCount: count)) ?? Data()
+        }
+        func close() {
+            try? handle.close()
+        }
+    }
+
+    /// The content digest used by the pre-save drift check. Reads at most
+    /// `editorTextLimit + 1` bytes of the already symlink-resolved, within-root
+    /// source — the read is bounded by the same limit that bounds the editor text
+    /// (the editor's initial text came from a read of at most that size), and no
+    /// further path resolution happens, so the read cannot expand the symlink
+    /// boundary. The bytes are decoded and re-encoded exactly the way `loadContent`
+    /// produces the editor text at edit start, so an unchanged file always digests
+    /// to the baseline even in the lossy-UTF-8 fallback case. Returns `nil` when
+    /// the file is missing, unreadable, or not a regular file, when a read error
+    /// occurs mid-way (fail closed: the bytes read before the error could
+    /// coincidentally match the baseline digest, so the content cannot be
+    /// verified), and when the content exceeds the editor limit (it then cannot
+    /// equal the editor's text, so the save must be refused).
+    static func currentContentDigest(
+        of url: URL,
+        reader: JSONSourceReading? = nil
+    ) -> Data? {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+              values.isRegularFile == true else { return nil }
+        let cap = Self.editorTextLimit + 1
+        let active: JSONSourceReading
+        do {
+            if let reader {
+                active = reader
+            } else {
+                active = try FileHandleSourceReader(url: url)
+            }
+        } catch {
+            return nil
+        }
+        defer { active.close() }
+        var data = Data()
+        while data.count < cap {
+            do {
+                let chunk = try active.read(upTo: cap - data.count)
+                if chunk.isEmpty { break }
+                data.append(chunk)
+            } catch {
+                // A read error mid-way (as opposed to EOF) fails closed: a digest
+                // of the partial read could coincidentally match the baseline and
+                // wrongly pass the check, so any error means "cannot verify".
+                return nil
+            }
+        }
+        guard data.count <= Self.editorTextLimit else { return nil }
+        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        return Data(SHA256.hash(data: Data(text.utf8)))
     }
 
     /// Write pasted JSON to a user-chosen location (no boundary constraint: the user
