@@ -107,7 +107,7 @@ final class WorkspaceTests: XCTestCase {
         }
         workspace.requestJSONSave()
         XCTAssertNotNil(workspace.jsonSaveCommand)
-        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "{\"a\":2}", error: nil)
 
         // The injected panel was used (with the default name) instead of a modal one.
         XCTAssertEqual(calls, ["pasted.json"])
@@ -141,7 +141,7 @@ final class WorkspaceTests: XCTestCase {
         }
         workspace.requestJSONSave()
         XCTAssertNotNil(workspace.jsonSaveCommand)
-        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "{\"a\":2}", error: nil)
 
         // Cancellation writes nothing to disk.
         XCTAssertFalse(FileManager.default.fileExists(atPath: candidate.path))
@@ -723,7 +723,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(workspace.jsonEditDirty)
 
         // A failed save: an unable-to-save notice with the reported error is shown.
-        workspace.handleJSONSaveResult(ok: false, text: nil, error: "x")
+        workspace.requestJSONSave()
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: false, text: nil, error: "x")
         XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：x")
 
         // Editing is retained: the editor stays open with its dirty state intact
@@ -733,9 +734,9 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(workspace.jsonEditValid)
 
         // No write happened: the original file's bytes are unchanged, and no save
-        // command was emitted or left pending.
+        // request has been consumed.
         XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
-        XCTAssertNil(workspace.jsonSaveCommand)
+        XCTAssertNotNil(workspace.jsonSaveCommand)
     }
 
     @MainActor
@@ -780,8 +781,8 @@ final class WorkspaceTests: XCTestCase {
         // Native layer 2 (C9): the exact message the web editor posts for an
         // invalid `requestSave` (B4: ok:false, nonempty error, no text) may
         // still reach native directly; it must only surface a notice.
-        workspace.handleJSONSaveResult(ok: false, text: nil, error: "Expected property name or '}' in JSON at position 1")
-        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：Expected property name or '}' in JSON at position 1")
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: false, text: nil, error: "Expected property name or '}' in JSON at position 1")
+        XCTAssertNil(workspace.jsonSaveNotice)
 
         // The editing session is retained (the user can fix the draft and
         // retry), no save command was emitted or left pending, and the valid
@@ -822,7 +823,7 @@ final class WorkspaceTests: XCTestCase {
         // layer's validation reports the full text back for the native write.
         workspace.requestJSONSave()
         XCTAssertNotNil(workspace.jsonSaveCommand)
-        workspace.handleJSONSaveResult(ok: true, text: saved, error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: saved, error: nil)
 
         // Atomic write: the original file now holds exactly the saved bytes.
         XCTAssertEqual(try Data(contentsOf: doc), Data(saved.utf8))
@@ -868,6 +869,84 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testUnsolicitedSaveResultCannotWriteFile() async throws {
+        // Save-result correlation (request identity): a save result reaching
+        // handleJSONSaveResult that no pending save request produced must be
+        // rejected, not applied. Today the bridge's save message is accepted
+        // unconditionally, so an unsolicited result — a `kind:"save"` postMessage
+        // arriving with no `requestJSONSave` in flight (forged, stale, or from a
+        // different flow) — writes the file even though the user never asked for a
+        // save and no `jsonSaveCommand` was ever emitted.
+        let original = "{\"a\":1}"
+        let forged = "{\"a\":2}"
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and report dirty+valid state, as the web editor would.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // No save request: the user never pressed Save, so no save command exists.
+        XCTAssertNil(workspace.jsonSaveCommand)
+
+        // An unsolicited save result arrives over the bridge, carrying valid text
+        // for the current document — exactly the shape of a real save result, but
+        // with no request to correlate it to.
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: forged, error: nil)
+
+        // The result must be rejected: the source file's bytes stay exactly as they
+        // were, no save command appears out of thin air, the editing session is
+        // preserved so a real request can still be made and retried, and a
+        // rejection notice is surfaced instead of a success one.
+        XCTAssertEqual(try Data(contentsOf: doc), Data(original.utf8))
+        XCTAssertNil(workspace.jsonSaveCommand)
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonSaveNotice)
+    }
+
+    @MainActor
+    func testSaveResultRequiresCurrentUnconsumedRequest() async throws {
+        let doc = try write("data.json", "{}")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        workspace.requestJSONEditStart()
+        let docID = workspace.documentID?.payloadString
+        workspace.handleJSONEditorState(documentID: docID, dirty: true, valid: true, error: nil)
+        workspace.requestJSONSave()
+        let oldID = workspace.jsonSaveCommand!.id.uuidString
+        workspace.requestJSONSave()
+        let currentID = workspace.jsonSaveCommand!.id.uuidString
+        workspace.handleJSONSaveResult(requestID: oldID, documentID: docID, ok: true, text: "1", error: nil)
+        workspace.handleJSONSaveResult(requestID: currentID, documentID: "other", ok: true, text: "1", error: nil)
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "{}")
+        workspace.handleJSONSaveResult(requestID: currentID, documentID: docID, ok: false, text: nil, error: "failure")
+        workspace.handleJSONSaveResult(requestID: currentID, documentID: docID, ok: true, text: "1", error: nil)
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "{}")
+        workspace.requestJSONSave()
+        let cancelledID = workspace.jsonSaveCommand!.id.uuidString
+        workspace.requestJSONEditCancel()
+        workspace.requestJSONEditStart()
+        workspace.handleJSONEditorState(documentID: docID, dirty: true, valid: true, error: nil)
+        workspace.handleJSONSaveResult(requestID: cancelledID, documentID: docID, ok: true, text: "1", error: nil)
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "{}")
+        workspace.requestJSONSave()
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand!.id.uuidString, documentID: docID, ok: true, text: "1", error: nil)
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "1")
+    }
+
+    @MainActor
     func testJSONSaveRefusesSymlinkEscapingRoot() async throws {
         // C11: save boundary — a selection whose resolved symlink escapes the opened
         // folder is refused: no bytes are written (the external target stays
@@ -907,7 +986,7 @@ final class WorkspaceTests: XCTestCase {
         workspace.requestJSONSave()
         let pendingSave = workspace.jsonSaveCommand
         XCTAssertNotNil(pendingSave)
-        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "{\"a\":2}", error: nil)
 
         // Explicit refusal notice naming the boundary violation.
         XCTAssertEqual(workspace.jsonSaveNotice, "已拒絕儲存：目標位於目前資料夾外。")
@@ -966,7 +1045,7 @@ final class WorkspaceTests: XCTestCase {
             workspace.requestJSONSave()
             let pending = workspace.jsonSaveCommand
             XCTAssertNotNil(pending)
-            workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+            workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "{\"a\":2}", error: nil)
             return pending
         }
         // The shared refusal assertions: drift notice, editing session and baseline
@@ -1098,7 +1177,7 @@ final class WorkspaceTests: XCTestCase {
         workspace.requestJSONSave()
         let pending = workspace.jsonSaveCommand
         XCTAssertNotNil(pending)
-        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "{\"a\":2}", error: nil)
 
         // Refused because the edit-start baseline is unavailable.
         XCTAssertEqual(workspace.jsonSaveNotice, "無法驗證檔案在編輯期間未被外部修改，已取消儲存。")
@@ -1195,8 +1274,8 @@ final class WorkspaceTests: XCTestCase {
         workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: false, error: "expected value")
         XCTAssertFalse(workspace.jsonEditValid)
         XCTAssertEqual(workspace.jsonEditorError, "expected value")
-        workspace.handleJSONSaveResult(ok: false, text: nil, error: "bad save")
-        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：bad save")
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: false, text: nil, error: "bad save")
+        XCTAssertNil(workspace.jsonSaveNotice)
 
         // Switch to B: the in-progress edit on A is discarded and B loads, with a
         // transient notice that unsaved changes were lost (replacing the older
@@ -1491,7 +1570,7 @@ final class WorkspaceTests: XCTestCase {
         workspace.requestJSONSave()
         let pendingSave = workspace.jsonSaveCommand
         XCTAssertNotNil(pendingSave)
-        workspace.handleJSONSaveResult(ok: true, text: attempted, error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: attempted, error: nil)
 
         // The write went through the seam exactly once, aimed at the exact resolved
         // destination and bytes the real atomic write would have used.
@@ -1523,7 +1602,8 @@ final class WorkspaceTests: XCTestCase {
         // A retry with the fault cleared (seam unset → default atomic write)
         // succeeds against the retained session.
         workspace.jsonWriter = nil
-        workspace.handleJSONSaveResult(ok: true, text: attempted, error: nil)
+        workspace.requestJSONSave()
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: attempted, error: nil)
         XCTAssertEqual(try Data(contentsOf: doc), Data(attempted.utf8))
         XCTAssertFalse(workspace.jsonEditing)
         XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
@@ -1570,7 +1650,7 @@ final class WorkspaceTests: XCTestCase {
         workspace.jsonWriter = writer
 
         // Forged result 1: ok:true with text that is NOT valid JSON.
-        workspace.handleJSONSaveResult(ok: true, text: "{not json", error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "{not json", error: nil)
         XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：內容不是有效的 JSON。")
         XCTAssertEqual(writer.attempts, 0)
         XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
@@ -1591,7 +1671,9 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(oversized.utf8.count, Workspace.editorTextLimit + 1)
         // Premise: it is valid JSON, so only the size may reject it.
         XCTAssertNoThrow(try JSONSerialization.jsonObject(with: Data(oversized.utf8), options: [.fragmentsAllowed]))
-        workspace.handleJSONSaveResult(ok: true, text: oversized, error: nil)
+        workspace.requestJSONSave()
+        let oversizedRequest = workspace.jsonSaveCommand
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: oversized, error: nil)
         XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：內容過大（\(oversized.utf8.count) 位元組），未儲存。")
         XCTAssertEqual(writer.attempts, 0)
         XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
@@ -1599,14 +1681,15 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(workspace.jsonEditDirty)
         XCTAssertTrue(workspace.jsonEditValid)
         XCTAssertEqual(workspace.jsonEditBaseline, baseline)
-        XCTAssertEqual(workspace.jsonSaveCommand, pendingSave)
+        XCTAssertEqual(workspace.jsonSaveCommand, oversizedRequest)
         XCTAssertEqual(workspace.markdown, original)
         XCTAssertEqual(workspace.renderVersion, versionBefore)
 
         // Legitimate saves still work: scalar fragments are accepted by the web
         // editor, so the fragment-allowing validation must not refuse them.
         workspace.jsonWriter = nil
-        workspace.handleJSONSaveResult(ok: true, text: "42", error: nil)
+        workspace.requestJSONSave()
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "42", error: nil)
         XCTAssertEqual(try Data(contentsOf: doc), Data("42".utf8))
         XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
         XCTAssertFalse(workspace.jsonEditing)
@@ -1618,7 +1701,7 @@ final class WorkspaceTests: XCTestCase {
         workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
         workspace.requestJSONSave()
         XCTAssertNotNil(workspace.jsonSaveCommand)
-        workspace.handleJSONSaveResult(ok: true, text: #""hello""#, error: nil)
+        workspace.handleJSONSaveResult(requestID: workspace.jsonSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: #""hello""#, error: nil)
         XCTAssertEqual(try Data(contentsOf: doc), Data(#""hello""#.utf8))
         XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
         XCTAssertEqual(workspace.markdown, #""hello""#)

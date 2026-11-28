@@ -119,7 +119,11 @@
     saveBtn.textContent = "Save";
     saveBtn.setAttribute("title", "Save JSON (⌘S)");
     saveBtn.setAttribute("aria-label", "Save JSON");
-    saveBtn.addEventListener("click", function () { requestSave(); });
+    saveBtn.addEventListener("click", function () {
+      if (!active || !active.alive) return;
+      refresh(active, false);
+      postNative({ kind: "saveRequest", documentID: active.documentID });
+    });
     var cancelBtn = makeEl(doc, "button", "json-editor-btn json-editor-cancel");
     cancelBtn.type = "button";
     cancelBtn.textContent = "Cancel";
@@ -284,7 +288,7 @@
 
     // Validate the live editor and report the result to native. Only valid JSON is
     // reported with its full text; native decides where/how to write.
-    requestSave: function () {
+    requestSave: function (requestID) {
       if (!active || !active.alive) return;
       var ed = active;
       var s = ed.state;
@@ -293,6 +297,7 @@
       if (!v.valid) {
         postNative({
           kind: "save",
+          requestID: requestID,
           documentID: ed.documentID,
           ok: false,
           error: v.message
@@ -301,6 +306,7 @@
       }
       postNative({
         kind: "save",
+        requestID: requestID,
         documentID: ed.documentID,
         ok: true,
         text: s.text

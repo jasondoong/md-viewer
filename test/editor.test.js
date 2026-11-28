@@ -469,8 +469,11 @@ section("B4. requestSave: valid → save ok:true + full text; invalid → save o
   ta.dispatchEvent("input");
   drainFrames();
 
+  host.querySelector(".json-editor-save").click();
+  assert(messages.at(-1).kind === "saveRequest" && messages.at(-1).documentID === "b4",
+    "toolbar asks native to issue a save request for the active document");
   const beforeSave = messages.length;
-  MDPJSONEditor.requestSave();
+  MDPJSONEditor.requestSave("request-123");
   const save = messages.length > beforeSave ? messages[messages.length - 1] : null;
   assert(save != null && save.kind === "save",
     "valid requestSave posts a save message (got: " + JSON.stringify(save) + ")");
@@ -480,6 +483,7 @@ section("B4. requestSave: valid → save ok:true + full text; invalid → save o
     "valid save carries the full current text, not the source (got: " + JSON.stringify(save && save.text) + ")");
   assert(save != null && save.documentID === "b4",
     "save carries the editor's documentID (got: " + JSON.stringify(save && save.documentID) + ")");
+  assert(save != null && save.requestID === "request-123", "save echoes request identity");
 
   // (b) Invalid: save reports the error and must not include any text.
   ta.value = "{bad";

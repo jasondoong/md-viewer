@@ -35,8 +35,9 @@ struct MarkdownWebView: NSViewRepresentable {
     /// editor bridge. Positional args: (documentID, dirty, valid, error).
     var onJSONEditorState: ((String?, Bool, Bool, String?) -> Void) = { _, _, _, _ in }
     /// The result of a `requestSave`: `ok` with `text` when valid, else `error`. No-op by default.
-    /// Positional args: (ok, text, error).
-    var onJSONSaveResult: ((Bool, String?, String?) -> Void) = { _, _, _ in }
+    /// Positional args: (request ID, document ID, ok, text, error).
+    var onJSONSaveResult: ((String?, String?, Bool, String?, String?) -> Void) = { _, _, _, _, _ in }
+    var onJSONSaveRequested: ((String?) -> Void) = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -80,9 +81,6 @@ struct MarkdownWebView: NSViewRepresentable {
         coordinator.onJSONEditorState = { documentID, dirty, valid, error in
             self.onJSONEditorState(documentID, dirty, valid, error)
         }
-        coordinator.onJSONSaveResult = { ok, text, error in
-            self.onJSONSaveResult(ok, text, error)
-        }
         coordinator.render(
             fileURL: fileURL,
             markdown: markdown,
@@ -108,11 +106,8 @@ struct MarkdownWebView: NSViewRepresentable {
         var parent: MarkdownWebView
         weak var webView: WKWebView?
         var onZoomBy: ((Double) -> Void)?
-        /// Live JSON editor state + save results reported back from the web layer
-        /// through the `jsonEditor` message channel. No-ops when the editor is absent.
-        /// Positional args: (documentID, dirty, valid, error) / (ok, text, error).
+        /// Live JSON editor state reported through the `jsonEditor` message channel.
         var onJSONEditorState: ((String?, Bool, Bool, String?) -> Void)?
-        var onJSONSaveResult: ((Bool, String?, String?) -> Void)?
         let schemeHandler = LocalSchemeHandler()
 
         private var pageLoaded = false
@@ -211,7 +206,7 @@ struct MarkdownWebView: NSViewRepresentable {
             if let cmd = job.jsonSaveCommand, cmd.id != self.lastJSONSaveCommandID {
                 self.lastJSONSaveCommandID = cmd.id
                 if cmd.documentID?.payloadString == id && cmd.renderVersion == job.version {
-                    webView.evaluateJavaScript("window.MDP?.requestSave();", completionHandler: nil)
+                    webView.evaluateJavaScript("window.MDP?.requestSave('\(cmd.id.uuidString)');", completionHandler: nil)
                 }
             }
         }
@@ -268,7 +263,8 @@ struct MarkdownWebView: NSViewRepresentable {
             case "jsonEditor":
                 // The live JSON editor reports two message kinds over one channel:
                 //   { kind:"state", documentID, dirty, valid, error }  (throttled on change)
-                //   { kind:"save",  documentID, ok, text?, error? }    (on Save)
+                //   { kind:"saveRequest", documentID }                (toolbar)
+                //   { kind:"save", requestID, documentID, ok, text?, error? }
                 // A host without the handler simply never sends these (no-op by design).
                 guard let dict = message.body as? [String: Any] else { return }
                 let kind = dict["kind"] as? String ?? "state"
@@ -277,7 +273,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     let ok = (dict["ok"] as? Bool) ?? false
                     let text = ok ? (dict["text"] as? String) : nil
                     let error = dict["error"] as? String
-                    parent.onJSONSaveResult(ok, text, error)
+                    parent.onJSONSaveResult(dict["requestID"] as? String, payloadID, ok, text, error)
+                } else if kind == "saveRequest" {
+                    parent.onJSONSaveRequested(payloadID)
                 } else {
                     let dirty = (dict["dirty"] as? Bool) ?? false
                     let valid = (dict["valid"] as? Bool) ?? true

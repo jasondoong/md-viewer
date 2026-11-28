@@ -53,6 +53,7 @@ final class Workspace {
     /// their own notices: cancel clears the notice, and a save result sets its own
     /// success/failure notice — neither goes through this path.
     private func endJSONEditing() {
+        pendingJSONSaveID = nil
         guard jsonEditing || jsonEditDirty else { return }
         jsonSaveNotice = jsonEditDirty ? "有未儲存變更已丟棄。" : nil
         jsonEditing = false
@@ -222,6 +223,7 @@ final class Workspace {
         let renderVersion: Int
     }
     private(set) var jsonSaveCommand: JSONSaveCommand? = nil
+    private var pendingJSONSaveID: UUID?
 
     /// The user-chosen destination for saving a pasted document. When set (e.g. by a
     /// test) it is called — on the main actor — with the default file name and returns
@@ -285,6 +287,7 @@ final class Workspace {
     /// Leave edit mode and discard in-progress edits without writing anything.
     func requestJSONEditCancel() {
         guard jsonEditing else { return }
+        pendingJSONSaveID = nil
         jsonEditing = false
         jsonEditDirty = false
         jsonEditValid = true
@@ -300,6 +303,7 @@ final class Workspace {
     func requestJSONSave() {
         guard jsonEditing, jsonEditDirty, jsonEditValid else { return }
         jsonSaveCommand = JSONSaveCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion)
+        pendingJSONSaveID = jsonSaveCommand?.id
     }
 
     /// Dismiss the transient save-notice banner. The notice is otherwise cleared on
@@ -322,7 +326,13 @@ final class Workspace {
     /// Called from the web layer after `requestSave` validation. On success the text
     /// is written (to the source file for a file document, or a user-chosen path for a
     /// pasted document); on failure the notice is surfaced and the editor is left open.
-    func handleJSONSaveResult(ok: Bool, text: String?, error: String?) {
+    func handleJSONSaveResult(requestID: String?, documentID payloadID: String?, ok: Bool, text: String?, error: String?) {
+        guard jsonEditing, let currentDocument = documentID, let pending = pendingJSONSaveID,
+              requestID == pending.uuidString,
+              let command = jsonSaveCommand, command.id == pending,
+              command.documentID == currentDocument, command.renderVersion == renderVersion,
+              payloadID == currentDocument.payloadString else { return }
+        pendingJSONSaveID = nil
         guard ok, let text else {
             jsonSaveNotice = "無法儲存：" + (error ?? "JSON 無效。")
             return

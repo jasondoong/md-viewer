@@ -143,8 +143,10 @@ struct DetailView: View {
                 onJSONEditorState: { docID, dirty, valid, error in
                     workspace.handleJSONEditorState(documentID: docID, dirty: dirty, valid: valid, error: error)
                 },
-                onJSONSaveResult: { ok, text, error in
-                    workspace.handleJSONSaveResult(ok: ok, text: text, error: error)
+                onJSONSaveResult: { requestID, docID, ok, text, error in
+                    workspace.handleJSONSaveResult(requestID: requestID, documentID: docID, ok: ok, text: text, error: error)
+                }, onJSONSaveRequested: { docID in
+                    if docID == workspace.documentID?.payloadString { workspace.requestJSONSave() }
                 }
             )
         } else if workspace.rootURL == nil {
@@ -196,8 +198,10 @@ struct DetailView: View {
                     onJSONEditorState: { docID, dirty, valid, error in
                         workspace.handleJSONEditorState(documentID: docID, dirty: dirty, valid: valid, error: error)
                     },
-                    onJSONSaveResult: { ok, text, error in
-                        workspace.handleJSONSaveResult(ok: ok, text: text, error: error)
+                    onJSONSaveResult: { requestID, docID, ok, text, error in
+                        workspace.handleJSONSaveResult(requestID: requestID, documentID: docID, ok: ok, text: text, error: error)
+                    }, onJSONSaveRequested: { docID in
+                        if docID == workspace.documentID?.payloadString { workspace.requestJSONSave() }
                     }
                 )
             }

@@ -265,9 +265,9 @@
     // Validate the live editor and report the result (and full text when valid) to
     // the native side via the `jsonEditor` message handler. No-op when the editor
     // module or a live editor is absent.
-    requestSave() {
+    requestSave(requestID) {
       if (typeof MDPJSONEditor === "undefined") return;
-      MDPJSONEditor.requestSave();
+      MDPJSONEditor.requestSave(requestID);
     }
   };
 
