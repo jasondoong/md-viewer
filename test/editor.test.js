@@ -6,7 +6,9 @@
 // mock + manual-rAF pattern. A1 only locks in that MDPJSONEditor exists and
 // exposes enter/exit/requestSave/clear and can be driven through them without
 // throwing. Deeper DOM behaviour (textarea value, save routing, etc.) is added
-// in later steps (A2/B*).
+// in later steps (A2/B*). B7 is locked in as B7.1 (per-documentID draft
+// isolation), B7.2 (32-entry store bound / eviction of the earliest entry),
+// and B7.3 (document of the B6/B7 plan contradiction).
 
 "use strict";
 
@@ -518,6 +520,180 @@ section("B6. exit clears the store; re-enter with same ID+source starts from sou
 
   MDPJSONEditor.exit();
   delete globalThis.window.webkit;
+}
+
+// B7.1 documentID isolation, tested through a lifecycle the code supports
+// WITHOUT an explicit exit: switching identities mid-session (the accidental
+// re-render / folder-watch refresh case documented in the json-editor.js
+// header). enter() for a different identity tears down the live editor but
+// must not touch the other identity's stored draft, and re-entering each id
+// restores its own draft.
+//
+// NOTE: exit() is deliberately NOT used between the switches. An explicit exit
+// discards the stored draft by design (plan B6, locked in above and in the
+// exit() implementation); see B7.3 for the resulting plan contradiction.
+//
+// Also note: the draft text is committed to the store by the rAF-throttled
+// refresh, and entering a different identity cancels any pending frame, so
+// each input must be drained before the next identity switch (matches real
+// browser behaviour, where a cancelled frame never runs). The documentIDs are
+// section-unique: the store is module-global, and earlier sections (e.g. A2)
+// leave entries behind when they enter without exiting.
+section("B7.1 documentID isolation: drafts survive an identity switch within an edit session (no exit)");
+{
+  const idA = "b71-1";
+  const idB = "b71-2";
+  const sourceA = '{"a":1}';
+  const sourceB = '{"b":1}';
+  const draftA = '{"a":2,"draft":true}';
+  const draftB = '{"b":2,"draft":true}';
+  const host = new MockElement("div");
+
+  // Enter A, make a dirty change, let it commit to the store.
+  const c1 = MDPJSONEditor.enter(host, { documentID: idA, source: sourceA });
+  assert(c1 != null, "enter A returns a controller");
+  let ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === sourceA,
+    "A seeded from sourceA (got: " + JSON.stringify(ta && ta.value) + ")");
+  ta.value = draftA;
+  ta.dispatchEvent("input");
+  drainFrames();
+
+  // Switch identity to B WITHOUT exit: A's live editor is torn down by the
+  // new enter, but A's stored draft must not be touched by B's edit.
+  const c2 = MDPJSONEditor.enter(host, { documentID: idB, source: sourceB });
+  assert(c2 != null, "enter B returns a controller");
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === sourceB,
+    "B seeded from sourceB, not A's draft (got: " + JSON.stringify(ta && ta.value) + ")");
+  ta.value = draftB;
+  ta.dispatchEvent("input");
+  drainFrames();
+
+  // Back to A: its own draft must come back, not B's draft or the source.
+  const c3 = MDPJSONEditor.enter(host, { documentID: idA, source: sourceA });
+  assert(c3 != null, "re-enter A returns a controller");
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === draftA,
+    "re-enter A restores its own draft (isolation + persistence) (got: " +
+      JSON.stringify(ta && ta.value) + ")");
+
+  // And B's draft is still intact for B.
+  const c4 = MDPJSONEditor.enter(host, { documentID: idB, source: sourceB });
+  assert(c4 != null, "re-enter B returns a controller");
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === draftB,
+    "re-enter B restores its own draft (got: " + JSON.stringify(ta && ta.value) + ")");
+
+  MDPJSONEditor.exit();
+}
+
+// B7.2 store bound: creating MAX_STORE(32)+1 distinct identities evicts the
+// earliest entry (plan B7 red text: 「連續建立 > MAX_STORE(32) 個 id 後最早的被逐出」).
+// Observed black-box through the public API only: MAX_STORE is module-private
+// (33 = 32 + 1, per Web/json-editor.js). The evicted id re-seeds from its
+// source on re-entry while the next-oldest id still carries its draft, proving
+// eviction removed exactly the oldest entry.
+//
+// Observation order matters: re-entering the evicted id inserts a fresh entry
+// and immediately evicts the next-oldest one, so assert lru-2 (retained) first,
+// then lru-1 (evicted).
+section("B7.2 store bound: after 33 distinct ids (MAX_STORE=32) the earliest entry is evicted");
+{
+  const COUNT = 33; // MAX_STORE (32) + 1, per Web/json-editor.js
+  const host = new MockElement("div");
+
+  for (let i = 1; i <= COUNT; i++) {
+    const id = "lru-" + i;
+    const source = '{"n":' + i + "}";
+    const draft = '{"n":' + i + ',"draft":true}';
+    const ctrl = MDPJSONEditor.enter(host, { documentID: id, source: source });
+    assert(ctrl != null, "enter " + id + " returns a controller");
+    const ta = host.querySelector(".json-editor-textarea");
+    assert(ta != null, "enter " + id + " injects a textarea");
+    if (ta != null) {
+      ta.value = draft;
+      ta.dispatchEvent("input");
+      // Commit the draft to the store before the next identity switch (the
+      // switch cancels any pending refresh frame).
+      drainFrames();
+    }
+  }
+
+  // Next-oldest entry (lru-2) must still be retained: re-entering it restores
+  // its draft (no store entry is created, so this observation evicts nothing).
+  MDPJSONEditor.enter(host, { documentID: "lru-2", source: '{"n":2}' });
+  let ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === '{"n":2,"draft":true}',
+    "next-oldest id (lru-2) is still retained with its draft (got: " +
+      JSON.stringify(ta && ta.value) + ")");
+
+  // Earliest id (lru-1) must have been evicted when the 33rd entry was
+  // inserted: re-entering it seeds from the source, not the stored draft.
+  const source1 = '{"n":1}';
+  MDPJSONEditor.enter(host, { documentID: "lru-1", source: source1 });
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === source1,
+    "earliest id (lru-1) was evicted: re-enter seeds from source, not draft (got: " +
+      JSON.stringify(ta && ta.value) + ")");
+
+  MDPJSONEditor.exit();
+}
+
+// B7.3 PLAN CONTRADICTION, locked in as documentation (not as a requirement):
+// Plan section B7's red scenario is 「enter(d1) 改 A、exit；enter(d2) 改 B；再
+// enter(d1) 應保留 A（隔離）」. The explicit exit between d1's edit and d1's
+// re-entry deletes d1's stored draft by design — that is exactly plan section
+// B6's requirement (「exit 回收編輯器並清 store；重新 enter 以 source 起算
+// （不留舊稿）」), implemented in MDPJSONEditor.exit() (store.delete for the
+// active documentID) and locked in by the B6 section above.
+//
+// B7's 「應保留 A」 therefore cannot hold under B6: satisfying it would
+// require exit() to KEEP the stored draft, which would fail B6's committed
+// assertion ("re-enter seeds the textarea from the source again (store
+// cleared, no stale draft)") and change product behaviour — Cancel / exit
+// ("Cancel editing and discard changes") and the post-save flow would silently
+// resurrect unsaved text on the next edit. No code change can make both green.
+//
+// This section executes the plan's exact scenario and locks in the
+// B6-compatible actual outcome: the re-entered d1 starts from its source, not
+// from the draft the explicit exit discarded. If the product later decides
+// drafts must survive an explicit exit, this section must be rewritten together
+// with B6 and the exit() implementation — a product decision, not a B7-local
+// change.
+section("B7.3 plan B7 exact scenario: explicit exit discards the draft (B6 semantics); 'retain A' is unsatisfiable under B6");
+{
+  const idD1 = "b73-1";
+  const idD2 = "b73-2";
+  const source1 = '{"a":1}';
+  const draftA = '{"a":2,"draft":true}';
+  const source2 = '{"b":1}';
+  const draftB = '{"b":2,"draft":true}';
+  const host = new MockElement("div");
+
+  MDPJSONEditor.enter(host, { documentID: idD1, source: source1 });
+  let ta = host.querySelector(".json-editor-textarea");
+  ta.value = draftA;
+  ta.dispatchEvent("input");
+  drainFrames();
+
+  MDPJSONEditor.exit(); // B6: this deletes idD1's stored draft
+
+  MDPJSONEditor.enter(host, { documentID: idD2, source: source2 });
+  ta = host.querySelector(".json-editor-textarea");
+  ta.value = draftB;
+  ta.dispatchEvent("input");
+  drainFrames();
+
+  // Plan B7 expects draftA here; B6 and the implementation yield source1.
+  MDPJSONEditor.enter(host, { documentID: idD1, source: source1 });
+  ta = host.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === source1,
+    "B7-exact-scenario actual behavior: re-enter the first id after an explicit exit starts " +
+      "from source (B6 semantics); plan B7's expected draftA is unsatisfiable without " +
+      "weakening B6 / changing exit() behavior (got: " + JSON.stringify(ta && ta.value) + ")");
+
+  MDPJSONEditor.exit();
 }
 
 // ---- Summary -----------------------------------------------------------
