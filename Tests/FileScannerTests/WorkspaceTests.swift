@@ -648,6 +648,69 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testJSONSaveRefusesSymlinkEscapingRoot() async throws {
+        // C11: save boundary — a selection whose resolved symlink escapes the opened
+        // folder is refused: no bytes are written (the external target stays
+        // unchanged), an explicit refusal notice is shown, and the editing session is
+        // retained so the user can fix and retry or cancel. The reachable state is a
+        // race while editing: after edit mode starts, the selected in-root file is
+        // replaced by a symlink whose target lies outside the opened folder.
+        let original = "{\"a\":1}"
+        let external = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".json")
+        let externalBytes = Data(#"{"external":true}"#.utf8)
+        try externalBytes.write(to: external)
+        defer { try? FileManager.default.removeItem(at: external) }
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+        let versionBefore = workspace.renderVersion
+
+        // Enter edit mode and report dirty+valid state, as the web editor would.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // While editing, an external actor replaces the selected in-root file with a
+        // symlink that escapes the opened folder. The selection URL is unchanged.
+        try FileManager.default.removeItem(at: doc)
+        try FileManager.default.createSymbolicLink(at: doc, withDestinationURL: external)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: doc.path), external.path)
+
+        // Save: the resolved target sits outside root, so the write must be refused.
+        workspace.requestJSONSave()
+        let pendingSave = workspace.jsonSaveCommand
+        XCTAssertNotNil(pendingSave)
+        workspace.handleJSONSaveResult(ok: true, text: "{\"a\":2}", error: nil)
+
+        // Explicit refusal notice naming the boundary violation.
+        XCTAssertEqual(workspace.jsonSaveNotice, "已拒絕儲存：目標位於目前資料夾外。")
+
+        // Nothing was written: the external target's bytes are unchanged, and the
+        // in-root path is still the escaping symlink (not replaced or overwritten).
+        XCTAssertEqual(try Data(contentsOf: external), externalBytes)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: doc.path), external.path)
+
+        // The rejected save is not re-emitted as a new command.
+        XCTAssertEqual(workspace.jsonSaveCommand, pendingSave)
+
+        // The editing session is retained (retry or cancel remains possible), the
+        // baseline content was not reloaded, and no render or load error happened.
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+    }
+
+    @MainActor
     func testAtomicWriteJSON() throws {
         // A4: writeJSONData is the single atomic write seam for JSON saves. A successful
         // write leaves exactly the given bytes at the destination.
