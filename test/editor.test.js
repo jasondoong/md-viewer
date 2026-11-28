@@ -466,6 +466,60 @@ section("B5. requestSave with no active editor posts no messages");
   delete globalThis.window.webkit;
 }
 
+// B6. exit tears down the editor AND drops the stored in-progress text for the
+// identity; re-entering with the same documentID and source must start from
+// `source` again (no stale dirty draft surviving the exit). Without the store
+// clear, re-entry would resurrect the edited text.
+section("B6. exit clears the store; re-enter with same ID+source starts from source again");
+{
+  const messages = [];
+  globalThis.window.webkit = {
+    messageHandlers: {
+      jsonEditor: { postMessage: (msg) => { messages.push(msg); } },
+    },
+  };
+
+  const source1 = '{"a":1}';
+  const host = new MockElement("div");
+
+  // First entry: seeded from source; make a dirty change.
+  const ctrl1 = MDPJSONEditor.enter(host, { documentID: "d1", source: source1 });
+  assert(ctrl1 != null, "first enter returns a controller");
+  const ta1 = host.querySelector(".json-editor-textarea");
+  assert(ta1 != null, "host contains .json-editor-textarea after first enter");
+  assert(ta1 != null && ta1.value === source1,
+    "initial textarea value equals the source (got: " + JSON.stringify(ta1 && ta1.value) + ")");
+
+  ta1.value = '{"a":2,"b":[1,2,3]}';
+  ta1.dispatchEvent("input");
+  drainFrames();
+  let last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.dirty === true,
+    "editor reports dirty after the change (got: " + JSON.stringify(last) + ")");
+
+  // exit: tear down the editor and drop the stored draft for d1.
+  MDPJSONEditor.exit();
+  assert(host.querySelector(".json-editor-textarea") == null,
+    "editor DOM is removed from the host after exit");
+
+  // Re-enter with the SAME identity and source: the store entry was cleared, so
+  // the textarea must come back seeded from the source, not the old draft.
+  const ctrl2 = MDPJSONEditor.enter(host, { documentID: "d1", source: source1 });
+  assert(ctrl2 != null, "second enter returns a controller");
+  const ta2 = host.querySelector(".json-editor-textarea");
+  assert(ta2 != null, "host contains .json-editor-textarea after re-enter");
+  assert(ta2 != null && ta2.value === source1,
+    "re-enter seeds the textarea from the source again (store cleared, no stale draft) (got: " +
+      JSON.stringify(ta2 && ta2.value) + ")");
+
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.dirty === false && last.valid === true,
+    "re-enter reports a fresh state {dirty:false, valid:true} (got: " + JSON.stringify(last) + ")");
+
+  MDPJSONEditor.exit();
+  delete globalThis.window.webkit;
+}
+
 // ---- Summary -----------------------------------------------------------
 console.log("\n" + "=".repeat(50));
 console.log("  Passed: " + passed + "  Failed: " + failed);
