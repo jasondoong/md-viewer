@@ -1291,6 +1291,60 @@ section("B11. save-success exit clears the store via exit; clear() is uncalled (
       JSON.stringify(ta3 && ta3.value) + ")");
   globalThis.MDPJSONEditor.exit();
 
+  // 6) D5 (integrates B11 + C10): re-entry after a save-success must seed the
+  //    textarea from the just-written content, not from a stale in-progress
+  //    draft. Step 3 above re-rendered the draft itself (saved === draft), so
+  //    its value check could not catch an uncleared store — only the dirty
+  //    baseline could. Here the re-render carries written content that is
+  //    deliberately distinct from the stale draft, so the value check itself
+  //    discriminates: a store entry that survived the save-success exit would
+  //    seed the textarea from the stale draft and report it as dirty against
+  //    the old source.
+  MDP.render({ kind: "json", json: saved, documentID: id, resetScroll: true });
+  MDP.setJSONEdit(true);
+  ta = contentEl.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === saved,
+    "d5: re-enter starts from the written content (got: " + JSON.stringify(ta && ta.value) + ")");
+
+  // Make a dirty draft that is distinct from the written content, then run the
+  // save-success flow (the editor reports the draft's full text; native writes
+  // it and exits edit mode, clearing the store entry via exit).
+  const d5Draft = '{"a":3,"draft":true}';
+  ta.value = d5Draft;
+  ta.dispatchEvent("input");
+  drainFrames();
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.dirty === true,
+    "d5: dirty draft is reported before save (got: " + JSON.stringify(last) + ")");
+  MDP.requestSave();
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "save" && last.ok === true &&
+         last.text === d5Draft && last.documentID === id,
+    "d5: requestSave reports the draft's full text (got: " + JSON.stringify(last) + ")");
+  const clearsBeforeD5 = clearCalls.length;
+  MDP.setJSONEdit(false);
+  assert(clearCalls.length === clearsBeforeD5,
+    "d5: save-success still clears the store via exit, not clear (got: " +
+      JSON.stringify(clearCalls) + ")");
+
+  // Native re-renders the written content. The re-rendered source is distinct
+  // from the stale draft (in the app it carries exactly the reported save text;
+  // the divergence is deliberate here so the value check — not just the dirty
+  // baseline — discriminates an uncleared store, as explained above).
+  const d5Written = '{"a":4}';
+  MDP.render({ kind: "json", json: d5Written, documentID: id, resetScroll: true });
+  MDP.setJSONEdit(true);
+  ta = contentEl.querySelector(".json-editor-textarea");
+  assert(ta != null && ta.value === d5Written && ta.value !== d5Draft,
+    "d5: re-enter after save seeds the textarea from the written content, not the stale draft (got: " +
+      JSON.stringify(ta && ta.value) + ")");
+  last = messages.length ? messages[messages.length - 1] : null;
+  assert(last != null && last.kind === "state" && last.dirty === false && last.valid === true &&
+         last.documentID === id,
+    "d5: re-enter reports {dirty:false, valid:true} against the written content — the store entry was cleared, not reused (got: " +
+      JSON.stringify(last) + ")");
+  globalThis.MDPJSONEditor.exit();
+
   // Restore the real globals for any later sections.
   globalThis.MDPJSONEditor = realEditor;
   delete globalThis.MDPJSONTree;

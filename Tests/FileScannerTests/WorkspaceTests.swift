@@ -843,6 +843,24 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.jsonEditCommand?.editing, false)
         XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
         XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, workspace.renderVersion)
+
+        // D5 (integrates B11 + C10): a successful save must leave the document ready
+        // for re-editing from the written content. Re-requesting the edit resumes on
+        // the same document identity (the identity the web editor keys its store by,
+        // so the re-entry must not be treated as a new document) and the editor's
+        // source is the reloaded — saved — text, not a stale in-progress draft.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertEqual(workspace.jsonEditCommand?.editing, true)
+        // Same document ID as before the save: the re-entry targets the same
+        // identity, so the web layer re-enters for the same store key.
+        XCTAssertEqual(workspace.jsonEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.jsonEditCommand?.documentID?.payloadString, payloadID)
+        // The reloaded content is exactly the saved text — the source the web
+        // editor seeds from on re-entry — and the new edit command is gated on the
+        // post-save render version, so it cannot act on the pre-save render.
+        XCTAssertEqual(workspace.markdown, saved)
+        XCTAssertEqual(workspace.jsonEditCommand?.renderVersion, workspace.renderVersion)
     }
 
     @MainActor
