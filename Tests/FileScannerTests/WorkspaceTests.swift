@@ -735,6 +735,61 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testInvalidEditorStateNeverSavesAndKeepsValidSourceFileUnchanged() async throws {
+        // D4 (integration over C6/C9): the full invalid-JSON flow must make it
+        // impossible to overwrite a valid source file. Two layers, both asserted:
+        // (1) web editor layer — locked in by B3/B4 in test/editor.test.js
+        // (invalid input disables the Save button and an invalid `requestSave`
+        // posts {kind:"save", ok:false, error} with NO `text` property, so the
+        // native side never receives invalid text as a save payload);
+        // (2) native layer — this test: with the editor reporting an invalid
+        // state, `requestJSONSave` emits no save command (the C6 guard, so the
+        // native menu path cannot start a save of an invalid draft), and even
+        // when the ok:false save result the editor posts for invalid input
+        // (B4's message shape) reaches native directly, it only surfaces a
+        // notice (C9) — no write, no pending command, editing retained, and the
+        // valid source file's bytes stay exactly as they were.
+        let original = "{\"a\":1}"
+        let doc = try write("data.json", original)
+        let originalBytes = try Data(contentsOf: doc)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode; the user has typed an invalid draft, so the web
+        // editor reports dirty + invalid (the B3/B4 scenario).
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: false, error: "expected value")
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertFalse(workspace.jsonEditValid)
+
+        // Native layer 1 (C6): an invalid editor state means no save command —
+        // the native save path cannot even start for an invalid draft.
+        workspace.requestJSONSave()
+        XCTAssertNil(workspace.jsonSaveCommand)
+
+        // Native layer 2 (C9): the exact message the web editor posts for an
+        // invalid `requestSave` (B4: ok:false, nonempty error, no text) may
+        // still reach native directly; it must only surface a notice.
+        workspace.handleJSONSaveResult(ok: false, text: nil, error: "Expected property name or '}' in JSON at position 1")
+        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：Expected property name or '}' in JSON at position 1")
+
+        // The editing session is retained (the user can fix the draft and
+        // retry), no save command was emitted or left pending, and the valid
+        // source file was never touched by the invalid draft.
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertFalse(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonSaveCommand)
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+    }
+
+    @MainActor
     func testJSONSaveFileHappyPathWritesReloadsAndLeavesEditing() async throws {
         // C10: file save happy path — selecting a JSON file, editing it, and saving
         // atomically writes the new bytes to the original file, reloads the document
