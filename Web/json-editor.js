@@ -28,9 +28,12 @@
 // so markup in a JSON string or key is data, never HTML/JS.
 //
 // Windows host compatibility: this module only posts to native when a `jsonEditor`
-// WebKit handler is present, and only activates when preview.js routes to it via
-// `setJSONEdit`. A host that does not wire the handler simply never enters edit
-// mode, so loading this script is a no-op there.
+// WebKit handler is present — `postNative` checks for the handler first, so on a
+// host that does not wire it (e.g. the Windows host) no state or save message is
+// ever delivered, and enter / input / requestSave never throw. Loading this
+// script is a no-op there; if such a host still routes to the editor via
+// `setJSONEdit`, the editor DOM still renders and edits work locally — only the
+// native reports are silently dropped.
 
 (function (root) {
   "use strict";

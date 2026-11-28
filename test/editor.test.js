@@ -10,7 +10,9 @@
 // isolation), B7.2 (32-entry store bound / eviction of the earliest entry),
 // B7.3 (document of the B6/B7 plan contradiction), and B7.4 (true LRU
 // eviction: re-entering the oldest id protects it; the next LRU id is
-// evicted on the overflow).
+// evicted on the overflow). B9 is locked in as the handler-less-host
+// section: with `window.webkit` absent, enter + input + requestSave never
+// throw and deliver no message.
 
 "use strict";
 
@@ -930,6 +932,66 @@ section("B8. XSS: <script> in a JSON string stays inert textarea text; status is
   MDPJSONEditor.exit();
   assert(globalThis.window.__HACK === undefined,
     "window.__HACK is still undefined after exit");
+}
+
+// B9. Handler-less host (Windows host): with `window.webkit` absent at all,
+// `enter` + input + `requestSave` must run to completion without throwing and
+// must not deliver any message to native. This locks in that loading
+// json-editor.js on a host that never wires the `jsonEditor` WebKit handler is
+// a safe no-op with respect to native messaging: `postNative` checks for the
+// handler first (short-circuiting) instead of touching
+// `window.webkit.messageHandlers` on undefined.
+//
+// It also locks in the ACTUAL behavior the json-editor.js header now states
+// (B9 aligned the header comment; no behavior change): if such a host still
+// routes to the editor via preview.js's `setJSONEdit`, enter still builds the
+// editor DOM and edits work locally — only the native reports (state/save)
+// are silently dropped.
+section("B9. no window.webkit (handler-less host): enter + input + requestSave never throw and post nothing");
+{
+  // Precondition: the host never wires the WebKit bridge. Defensively remove
+  // any handler a prior section may have left behind.
+  delete globalThis.window.webkit;
+  assert(globalThis.window.webkit === undefined,
+    "precondition: window.webkit is absent (handler-less host)");
+
+  // Watch for an accidental delivery fallback: if postNative regressed to a
+  // raw `window.postMessage` (or similar) instead of the guarded handler
+  // lookup, this spy would record the delivery.
+  const posts = [];
+  const realPostMessage = globalThis.window.postMessage;
+  globalThis.window.postMessage = (msg) => { posts.push(msg); };
+
+  const host = new MockElement("div");
+  const source = '{"a":1}';
+  try {
+    // enter: must not throw even though its initial refresh() calls postNative.
+    const ctrl = MDPJSONEditor.enter(host, { documentID: "b9", source: source });
+    assert(ctrl != null, "enter returns a controller without window.webkit");
+    const ta = host.querySelector(".json-editor-textarea");
+    assert(ta != null && ta.value === source,
+      "enter still injects the editor and seeds the textarea (the DOM needs no handler) (got: " +
+        JSON.stringify(ta && ta.value) + ")");
+
+    // input: the rAF-throttled state report runs through the guarded postNative.
+    ta.value = '{"a":2}';
+    ta.dispatchEvent("input");
+    drainFrames();
+
+    // requestSave: the save report runs through the guarded postNative.
+    MDPJSONEditor.requestSave();
+    assert(true, "enter + input + requestSave did not throw without window.webkit");
+  } catch (e) {
+    assert(false, "enter + input + requestSave must not throw without window.webkit (got: " + e + ")");
+  }
+
+  assert(globalThis.window.webkit === undefined,
+    "window.webkit is still absent: the editor never (re)creates the bridge");
+  assert(posts.length === 0,
+    "no message was delivered through any fallback channel (got: " + JSON.stringify(posts) + ")");
+
+  MDPJSONEditor.exit();
+  globalThis.window.postMessage = realPostMessage;
 }
 
 // ---- Summary -----------------------------------------------------------
