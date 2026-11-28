@@ -546,6 +546,9 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.documentID?.payloadString, bID)
         XCTAssertFalse(workspace.jsonEditDirty)
         XCTAssertTrue(workspace.jsonEditValid)
+        // Switching ended the edit on A, so the syntax error A's editor reported
+        // must not survive: `jsonEditorError` is documented nil when not editing.
+        XCTAssertNil(workspace.jsonEditorError)
         workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: false, error: "late A")
         XCTAssertFalse(workspace.jsonEditDirty)
         XCTAssertTrue(workspace.jsonEditValid)
@@ -708,6 +711,55 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.markdown, original)
         XCTAssertNil(workspace.loadError)
         XCTAssertEqual(workspace.renderVersion, versionBefore)
+    }
+
+    @MainActor
+    func testSelectingAnotherFileDiscardsInprogressEdit() async throws {
+        // C12: unsaved changes are discarded (silently, per SPEC) when the active
+        // document changes: selecting B while A is in edit mode with a dirty,
+        // invalid draft and a pending save-failure notice resets the native editing
+        // state (editing/dirty false, valid true), clears the transient save notice
+        // and the editor error (documented nil when not editing), loads B, and
+        // writes nothing — A's bytes on disk stay unchanged.
+        let a = try write("a.json", "{\"a\":1}")
+        let b = try write("b.json", "{\"b\":2}")
+        let aBytes = try Data(contentsOf: a)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Enter edit mode on A and simulate the web editor: dirty+valid, then the
+        // user breaks the JSON (invalid with a reported error), then a save attempt
+        // fails and leaves an unable-to-save notice.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .json)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        workspace.handleJSONEditorState(documentID: aID, dirty: true, valid: false, error: "expected value")
+        XCTAssertFalse(workspace.jsonEditValid)
+        XCTAssertEqual(workspace.jsonEditorError, "expected value")
+        workspace.handleJSONSaveResult(ok: false, text: nil, error: "bad save")
+        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：bad save")
+
+        // Switch to B: the in-progress edit on A is discarded and B loads.
+        workspace.select(b)
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "b.json")
+        XCTAssertEqual(workspace.markdown, "{\"b\":2}")
+
+        // Native editing state fully reset, including the documented-nil editor
+        // error and the transient save notice.
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertFalse(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+        XCTAssertNil(workspace.jsonSaveNotice)
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
     }
 
     @MainActor

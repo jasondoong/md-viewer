@@ -49,6 +49,10 @@ final class Workspace {
         jsonEditing = false
         jsonEditDirty = false
         jsonEditValid = true
+        // The live editor is gone, so its reported syntax error no longer applies
+        // (documented nil when not editing); a stale error would otherwise leak
+        // into the next document.
+        jsonEditorError = nil
         jsonSaveNotice = nil
     }
 
