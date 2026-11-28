@@ -130,6 +130,106 @@ final class MDPreviewUITests: XCTestCase {
         app.buttons["Preview"].click()
         XCTAssertTrue(app.staticTexts["Pasted JSON"].waitForExistence(timeout: 5))
     }
+    func testJSONSaveMenuEnableConditions() throws {
+        // E1: lock in the "Save JSON…" menu enable condition end-to-end on the real
+        // app. The JSON menu shows "Save JSON…" only while a live editor is active
+        // (editing), and the item is enabled only when the editor reports dirty AND
+        // valid JSON. Drives the actual editor in the web view:
+        //   1. not editing          → "Save JSON…" does not exist at all
+        //   2. editing, pristine    → "Save JSON…" exists but is disabled
+        //   3. dirty + valid JSON   → "Save JSON…" is enabled
+        //   4. dirty + invalid JSON → "Save JSON…" is disabled again
+        // macOS AXMenu elements do not expose their titles to automation until the
+        // owning menu bar item has opened them (`app.menus` reports empty titles),
+        // so the items are reached via `app.menuBarItems["JSON"].menuItems`, which
+        // mirrors the current menu branch. The menu is opened before asserting so
+        // that menu validation runs, and dismissed with Escape afterwards.
+        // typeText generates key events, so the active IME can compose or change the
+        // input; switch to an ASCII input source first (same pattern as the Quick
+        // Open search test).
+        let originalInput = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        let asciiInput = TISCopyCurrentASCIICapableKeyboardInputSource().takeRetainedValue()
+        XCTAssertEqual(TISSelectInputSource(asciiInput), noErr)
+        defer { TISSelectInputSource(originalInput) }
+        let root = try makeFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "{\"a\":1}".write(to: root.appendingPathComponent("data.json"), atomically: true, encoding: .utf8)
+        let app = launch(in: root)
+        defer { app.terminate() }
+
+        let preview = app.webViews.firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        let jsonMenuBarItem = app.menuBarItems["JSON"]
+        XCTAssertTrue(jsonMenuBarItem.waitForExistence(timeout: 10))
+        let jsonItems = jsonMenuBarItem.menuItems
+
+        // Phase 1: not editing — the menu offers "Edit JSON" only; "Save JSON…"
+        // must not exist at all (Save is only reachable while editing).
+        jsonMenuBarItem.click()
+        let editItem = jsonItems["Edit JSON"]
+        XCTAssertTrue(editItem.waitForExistence(timeout: 5))
+        XCTAssertTrue(editItem.isEnabled)
+        XCTAssertFalse(jsonItems["Save JSON…"].exists, "Save JSON… must not exist while not editing")
+        app.typeKey(.escape, modifierFlags: []) // dismiss the menu
+
+        // Phase 2: editing, pristine (not dirty) — "Save JSON…" exists but is
+        // disabled; the menu has switched to the editing branch.
+        jsonMenuBarItem.click()
+        editItem.click() // executes "Edit JSON"; the menu closes automatically
+        // The web editor builds its toolbar; wait for its Save button.
+        let webSave = app.webViews.buttons["Save JSON"]
+        XCTAssertTrue(webSave.waitForExistence(timeout: 10))
+        jsonMenuBarItem.click()
+        let saveItem = jsonItems["Save JSON…"]
+        XCTAssertTrue(saveItem.waitForExistence(timeout: 5))
+        XCTAssertFalse(saveItem.isEnabled, "Save must be disabled for a pristine draft")
+        XCTAssertFalse(jsonItems["Edit JSON"].exists, "menu must be in the editing branch")
+        app.typeKey(.escape, modifierFlags: [])
+
+        // Phase 3: dirty + valid — replace the whole text with different, valid
+        // JSON (select all, then type). The web editor's Save button mirrors the
+        // dirty+valid condition, so use it to know when the state settled before
+        // asserting on the menu.
+        focusJSONEditor(app: app, preview: preview)
+        app.typeKey("a", modifierFlags: .command) // ⌘A: select all in the editor
+        app.typeText("{\"a\":2}") // replace the selection: dirty, still valid
+        XCTAssertTrue(eventually({ webSave.isEnabled }), "web editor Save should be enabled for a dirty+valid draft")
+        Thread.sleep(forTimeInterval: 0.3) // let native apply the posted state
+        jsonMenuBarItem.click()
+        XCTAssertTrue(saveItem.waitForExistence(timeout: 5))
+        XCTAssertTrue(saveItem.isEnabled, "Save must be enabled when editing + dirty + valid")
+        app.typeKey(.escape, modifierFlags: [])
+
+        // Phase 4: dirty + invalid — break the draft; Save must disable again.
+        app.typeText("x")
+        XCTAssertTrue(eventually({ !webSave.isEnabled }), "web editor Save should be disabled for an invalid draft")
+        Thread.sleep(forTimeInterval: 0.3)
+        jsonMenuBarItem.click()
+        XCTAssertTrue(saveItem.waitForExistence(timeout: 5))
+        XCTAssertFalse(saveItem.isEnabled, "Save must be disabled for an invalid draft")
+    }
+
+    private func focusJSONEditor(app: XCUIApplication, preview: XCUIElement) {
+        // The editor textarea (aria-label "JSON source editor") may be exposed as a
+        // text field; otherwise a center click on the web view still lands in the
+        // textarea (the toolbar occupies only a thin band at the top).
+        let field = app.webViews.textFields["JSON source editor"]
+        if field.waitForExistence(timeout: 2) {
+            field.click()
+        } else {
+            preview.click()
+        }
+    }
+
+    private func eventually(_ condition: @escaping () -> Bool, timeout: TimeInterval = 5) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if condition() { return true }
+            if Date() >= deadline { return false }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
     func testOpenFileThroughLaunchServices() throws {
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".mdpreview-open-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
