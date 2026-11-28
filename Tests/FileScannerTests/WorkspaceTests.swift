@@ -1354,6 +1354,108 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(before, try FileManager.default.contentsOfDirectory(atPath: dir.path))
     }
 
+    @MainActor
+    func testSaveWriteFailurePreservesOriginalBytesNoticeAndEditing() async throws {
+        // D3: a failed save write must leave the original file's bytes intact (no
+        // partial artifact), surface a save-failure notice, and retain the editing
+        // session — including its baseline — so the user can retry. The write
+        // failure is injected through the deterministic JSONWriting seam: forcing a
+        // real I/O failure via permissions is unreliable, and the seam leaves the
+        // default (atomic) write untouched when unset.
+        let original = "{\"a\":1}"
+        let attempted = "{\"a\":2}"
+        let doc = try write("data.json", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertTrue(workspace.canEditJSON)
+        let payloadID = workspace.documentID?.payloadString
+        let versionBefore = workspace.renderVersion
+
+        // Enter edit mode and report dirty+valid state, as the web editor would.
+        workspace.requestJSONEditStart()
+        XCTAssertTrue(workspace.jsonEditing)
+        let baseline = workspace.jsonEditBaseline
+        XCTAssertNotNil(baseline)
+        workspace.handleJSONEditorState(documentID: payloadID, dirty: true, valid: true, error: nil)
+        XCTAssertTrue(workspace.jsonEditDirty)
+
+        // Inject a writer that fails deterministically instead of performing the
+        // default atomic write.
+        let injected = FailingJSONWriter(error: DeterministicWriteError())
+        workspace.jsonWriter = injected
+
+        workspace.requestJSONSave()
+        let pendingSave = workspace.jsonSaveCommand
+        XCTAssertNotNil(pendingSave)
+        workspace.handleJSONSaveResult(ok: true, text: attempted, error: nil)
+
+        // The write went through the seam exactly once, aimed at the exact resolved
+        // destination and bytes the real atomic write would have used.
+        XCTAssertEqual(injected.attempts, 1)
+        XCTAssertEqual(injected.data, Data(attempted.utf8))
+        XCTAssertEqual(injected.url, doc.resolvingSymlinksInPath())
+
+        // The original file's bytes are preserved exactly (no partial artifact).
+        XCTAssertEqual(try Data(contentsOf: doc), Data(original.utf8))
+
+        // A save-failure notice carrying the write error is shown.
+        XCTAssertEqual(workspace.jsonSaveNotice, "儲存失敗：test-write-failure")
+
+        // The failed save is not re-emitted as a new command.
+        XCTAssertEqual(workspace.jsonSaveCommand, pendingSave)
+
+        // The editing session is retained (retry or cancel remains possible):
+        // still editing with its dirty/valid state, the baseline kept for the next
+        // pre-save check, and no reload of the source.
+        XCTAssertTrue(workspace.jsonEditing)
+        XCTAssertTrue(workspace.jsonEditDirty)
+        XCTAssertTrue(workspace.jsonEditValid)
+        XCTAssertNil(workspace.jsonEditorError)
+        XCTAssertEqual(workspace.jsonEditBaseline, baseline)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+
+        // A retry with the fault cleared (seam unset → default atomic write)
+        // succeeds against the retained session.
+        workspace.jsonWriter = nil
+        workspace.handleJSONSaveResult(ok: true, text: attempted, error: nil)
+        XCTAssertEqual(try Data(contentsOf: doc), Data(attempted.utf8))
+        XCTAssertFalse(workspace.jsonEditing)
+        XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 data.json。")
+    }
+
+}
+
+/// A deterministic error with a locale-independent message, so the save-failure
+/// notice it produces can be asserted exactly.
+private struct DeterministicWriteError: LocalizedError {
+    var errorDescription: String? { "test-write-failure" }
+}
+
+/// Test seam for `Workspace.writeJSONData`'s `writer:` parameter (plan D3): records
+/// each write attempt (bytes and destination) and throws the configured error without
+/// touching the file system, so the save-failure path is testable deterministically
+/// without relying on unstable permission states.
+private final class FailingJSONWriter: Workspace.JSONWriting {
+    let error: Error
+    private(set) var attempts = 0
+    private(set) var data: Data?
+    private(set) var url: URL?
+
+    init(error: Error) {
+        self.error = error
+    }
+
+    func write(_ data: Data, to url: URL) throws {
+        attempts += 1
+        self.data = data
+        self.url = url
+        throw error
+    }
 }
 
 /// Test seam for `Workspace.currentContentDigest`'s `reader:` parameter: serves

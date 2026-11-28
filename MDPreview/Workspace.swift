@@ -223,6 +223,13 @@ final class Workspace {
     /// behavior.
     @ObservationIgnored var jsonSavePanelHandler: ((String) -> (url: URL?, cancelled: Bool))?
 
+    /// The writer used for file-document JSON saves (plan D3). When set (e.g. by a
+    /// test) it performs the write instead of the default; when `nil` the atomic
+    /// write is used, preserving the original behavior. It only replaces how the
+    /// bytes are written — the destination is the same already-resolved, within-root
+    /// URL the atomic write would use, so it does not expand the write boundary.
+    @ObservationIgnored var jsonWriter: JSONWriting?
+
     /// Whether the current document can enter edit mode: it must be JSON, must have
     /// been read (an oversized file's content was not read), and its text must be
     /// within the editable limit.
@@ -364,7 +371,7 @@ final class Workspace {
             return
         }
         do {
-            try Workspace.writeJSONData(data, to: resolved)
+            try Workspace.writeJSONData(data, to: resolved, writer: jsonWriter)
             // Reload from disk so the tree reflects the saved content, then leave edit
             // mode and clear the web editor's in-progress text for this identity.
             // The baseline belongs to the edit session, so it goes with it (a failed
@@ -968,13 +975,32 @@ final class Workspace {
 
     // MARK: - Helpers
 
-    /// Atomic write seam for JSON saves (file document and pasted document). Writes the
-    /// data to the destination via a temporary file in the same directory, renamed into
-    /// place, so a failed write never leaves a half-written file at the destination.
-    /// Note: `.atomic` guarantees "not a partial file" on failure, not crash durability
-    /// (no fsync); that is out of scope here.
-    static func writeJSONData(_ data: Data, to url: URL) throws {
-        try data.write(to: url, options: [.atomic])
+    /// A writer over a JSON save destination (plan D3). Production writes atomically
+    /// via `AtomicJSONWriter`; the seam exists so the write-failure path is testable
+    /// without forcing an unstable permission state (read-only files and the like
+    /// are unreliable across volumes and CI). The seam only replaces how the bytes
+    /// are written: it receives the same already-resolved, within-root URL the
+    /// atomic write would use, so it does not expand the write boundary.
+    protocol JSONWriting {
+        /// Writes `data` to `url`.
+        func write(_ data: Data, to url: URL) throws
+    }
+
+    private struct AtomicJSONWriter: JSONWriting {
+        func write(_ data: Data, to url: URL) throws {
+            try data.write(to: url, options: [.atomic])
+        }
+    }
+
+    /// Atomic write seam for JSON saves (file document and pasted document). With no
+    /// writer injected the data is written to the destination via a temporary file in
+    /// the same directory, renamed into place, so a failed write never leaves a
+    /// half-written file at the destination; an injected `JSONWriting` seam replaces
+    /// how the bytes are written (the destination URL is unchanged). Note: `.atomic`
+    /// guarantees "not a partial file" on failure, not crash durability (no fsync);
+    /// that is out of scope here.
+    static func writeJSONData(_ data: Data, to url: URL, writer: JSONWriting? = nil) throws {
+        try (writer ?? AtomicJSONWriter()).write(data, to: url)
     }
 
     private func isDirectory(_ url: URL) -> Bool {
