@@ -111,7 +111,10 @@ struct MarkdownWebView: NSViewRepresentable {
             jsonTreeCommand: jsonTreeCommand,
             jsonEditing: jsonEditing,
             jsonEditCommand: jsonEditCommand,
-            jsonSaveCommand: jsonSaveCommand
+            jsonSaveCommand: jsonSaveCommand,
+            markdownEditing: markdownEditing,
+            mdEditCommand: mdEditCommand,
+            mdSaveCommand: mdSaveCommand
         )
     }
 
@@ -161,7 +164,11 @@ struct MarkdownWebView: NSViewRepresentable {
             schemeHandler.rootURL = parent.rootURL
         }
 
-        func render(fileURL: URL?, markdown: String, documentKind: Workspace.DocumentKind?, documentID: Workspace.DocumentID?, version: Int, jsonTreeCommand: Workspace.JSONTreeCommand?, jsonEditing: Bool = false, jsonEditCommand: Workspace.JSONEditCommand? = nil, jsonSaveCommand: Workspace.JSONSaveCommand? = nil, markdownEditing: Bool = false, mdEditCommand: Workspace.MDEditCommand? = nil, mdSaveCommand: Workspace.MDSaveCommand? = nil) {
+        /// The markdown editing parameters have NO defaults on purpose: a caller
+        /// that forgets to forward them must fail at compile time, not silently
+        /// no-op. Regression this guards: "Edit Markdown" menu item did nothing
+        /// because updateNSView dropped the parameters and the defaults masked it.
+        func render(fileURL: URL?, markdown: String, documentKind: Workspace.DocumentKind?, documentID: Workspace.DocumentID?, version: Int, jsonTreeCommand: Workspace.JSONTreeCommand?, jsonEditing: Bool = false, jsonEditCommand: Workspace.JSONEditCommand? = nil, jsonSaveCommand: Workspace.JSONSaveCommand? = nil, markdownEditing: Bool, mdEditCommand: Workspace.MDEditCommand?, mdSaveCommand: Workspace.MDSaveCommand?) {
             pending = (fileURL, markdown, documentKind, documentID, version, jsonTreeCommand, jsonEditing, jsonEditCommand, jsonSaveCommand, markdownEditing, mdEditCommand, mdSaveCommand)
             flush()
         }

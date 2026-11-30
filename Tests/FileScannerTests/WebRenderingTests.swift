@@ -31,7 +31,8 @@ final class WebRenderingTests: XCTestCase {
         }
         let markdownID = Workspace.DocumentID.pasted(UUID())
         coordinator.render(fileURL: nil, markdown: "# Hello WebKit\n\n**bold**", documentKind: .markdown,
-                           documentID: markdownID, version: 2, jsonTreeCommand: nil)
+                           documentID: markdownID, version: 2, jsonTreeCommand: nil,
+                           markdownEditing: false, mdEditCommand: nil, mdSaveCommand: nil)
         var markdownOK = false
         for _ in 0..<100 {
             markdownOK = (try? await webView.evaluateJavaScript("document.querySelector('#content h1')?.textContent === 'Hello WebKit' && document.querySelector('#content strong')?.textContent === 'bold'") as? Bool) == true
@@ -40,7 +41,8 @@ final class WebRenderingTests: XCTestCase {
         }
         XCTAssertTrue(markdownOK, "Markdown was not rendered in WKWebView")
         coordinator.render(fileURL: nil, markdown: "{\"answer\":42}", documentKind: .json,
-                           documentID: .pasted(UUID()), version: 3, jsonTreeCommand: nil)
+                           documentID: .pasted(UUID()), version: 3, jsonTreeCommand: nil,
+                           markdownEditing: false, mdEditCommand: nil, mdSaveCommand: nil)
         var jsonOK = false
         for _ in 0..<100 {
             jsonOK = (try? await webView.evaluateJavaScript("document.querySelector('#content .json-tree button.json-object')?.getAttribute('aria-label') === 'Object, 1 key'") as? Bool) == true
@@ -50,16 +52,19 @@ final class WebRenderingTests: XCTestCase {
         XCTAssertTrue(jsonOK, "JSON was not rendered in WKWebView")
         let treeID = Workspace.DocumentID.pasted(UUID())
         coordinator.render(fileURL: nil, markdown: "{\"answer\":42}", documentKind: .json,
-                           documentID: treeID, version: 4, jsonTreeCommand: nil)
+                           documentID: treeID, version: 4, jsonTreeCommand: nil,
+                           markdownEditing: false, mdEditCommand: nil, mdSaveCommand: nil)
         try await Task.sleep(nanoseconds: 100_000_000)
         let collapse = Workspace.JSONTreeCommand(id: UUID(), documentID: treeID, renderVersion: 4, expanded: false)
         coordinator.render(fileURL: nil, markdown: "{\"answer\":42}", documentKind: .json,
-                           documentID: treeID, version: 4, jsonTreeCommand: collapse)
+                           documentID: treeID, version: 4, jsonTreeCommand: collapse,
+                           markdownEditing: false, mdEditCommand: nil, mdSaveCommand: nil)
         try await Task.sleep(nanoseconds: 100_000_000)
         let collapsed = try await webView.evaluateJavaScript("document.querySelector('#content button.json-object')?.getAttribute('aria-expanded')") as? String
         XCTAssertEqual(collapsed, "false")
         coordinator.render(fileURL: nil, markdown: "{invalid", documentKind: .json,
-                           documentID: .pasted(UUID()), version: 5, jsonTreeCommand: nil)
+                           documentID: .pasted(UUID()), version: 5, jsonTreeCommand: nil,
+                           markdownEditing: false, mdEditCommand: nil, mdSaveCommand: nil)
         for _ in 0..<100 {
             if (try? await webView.evaluateJavaScript("document.querySelector('.json-error')?.textContent.includes('Invalid JSON') && document.querySelector('.json-source')?.textContent === '{invalid'") as? Bool) == true { return }
             try await Task.sleep(nanoseconds: 50_000_000)
@@ -76,7 +81,8 @@ final class WebRenderingTests: XCTestCase {
         func render(_ file: URL, heading: String, version: Int) {
             coordinator.render(fileURL: file, markdown: "# \(heading)\n\n" + paragraphs,
                                documentKind: .markdown, documentID: .file(path: file.path), version: version,
-                               jsonTreeCommand: nil)
+                               jsonTreeCommand: nil,
+                               markdownEditing: false, mdEditCommand: nil, mdSaveCommand: nil)
         }
 
         render(first, heading: "Original", version: 2)
