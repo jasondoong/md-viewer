@@ -44,6 +44,21 @@ struct MarkdownWebView: NSViewRepresentable {
     /// memberwise init stays usable for hosts/tests that don't wire the bridge.
     var onJSONEditCancel: ((String?) -> Void) = { _ in }
 
+    // MARK: - Markdown editor bridge
+
+    /// Whether the current Markdown document is in edit mode.
+    var markdownEditing: Bool = false
+    var mdEditCommand: Workspace.MDEditCommand? = nil
+    var mdSaveCommand: Workspace.MDSaveCommand? = nil
+    /// The live Markdown editor's state (dirty) for the current document.
+    var onMDEditorState: ((String?, Bool) -> Void) = { _, _ in }
+    /// The result of a Markdown save request.
+    var onMDSaveResult: ((String?, String?, Bool, String?) -> Void) = { _, _, _, _ in }
+    /// Requested by the live editor's Save toolbar button.
+    var onMDSaveRequested: ((String?) -> Void) = { _ in }
+    /// Requested by the live editor's Cancel button.
+    var onMDEditCancel: ((String?) -> Void) = { _ in }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
@@ -55,6 +70,7 @@ struct MarkdownWebView: NSViewRepresentable {
         // The live JSON editor reports state (dirty/valid) and save results back to
         // the host through this handler; it is a no-op when the editor is absent.
         config.userContentController.add(context.coordinator, name: "jsonEditor")
+        config.userContentController.add(context.coordinator, name: "mdEditor")
 
         let webView = ZoomScrollWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -102,6 +118,7 @@ struct MarkdownWebView: NSViewRepresentable {
     static func dismantleNSView(_ webView: ZoomScrollWebView, coordinator: Coordinator) {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "linkClicked")
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "jsonEditor")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "mdEditor")
     }
 
     // MARK: - Coordinator
@@ -125,13 +142,18 @@ struct MarkdownWebView: NSViewRepresentable {
             jsonTreeCommand: Workspace.JSONTreeCommand?,
             jsonEditing: Bool,
             jsonEditCommand: Workspace.JSONEditCommand?,
-            jsonSaveCommand: Workspace.JSONSaveCommand?
+            jsonSaveCommand: Workspace.JSONSaveCommand?,
+            markdownEditing: Bool,
+            mdEditCommand: Workspace.MDEditCommand?,
+            mdSaveCommand: Workspace.MDSaveCommand?
         )?
         private var renderedDocumentID: String?
         private var renderedVersion = -1
         private var lastJSONTreeCommandID: UUID?
         private var lastJSONEditCommandID: UUID?
         private var lastJSONSaveCommandID: UUID?
+        private var lastMDEditCommandID: UUID?
+        private var lastMDSaveCommandID: UUID?
 
         init(parent: MarkdownWebView) {
             self.parent = parent
@@ -139,8 +161,8 @@ struct MarkdownWebView: NSViewRepresentable {
             schemeHandler.rootURL = parent.rootURL
         }
 
-        func render(fileURL: URL?, markdown: String, documentKind: Workspace.DocumentKind?, documentID: Workspace.DocumentID?, version: Int, jsonTreeCommand: Workspace.JSONTreeCommand?, jsonEditing: Bool = false, jsonEditCommand: Workspace.JSONEditCommand? = nil, jsonSaveCommand: Workspace.JSONSaveCommand? = nil) {
-            pending = (fileURL, markdown, documentKind, documentID, version, jsonTreeCommand, jsonEditing, jsonEditCommand, jsonSaveCommand)
+        func render(fileURL: URL?, markdown: String, documentKind: Workspace.DocumentKind?, documentID: Workspace.DocumentID?, version: Int, jsonTreeCommand: Workspace.JSONTreeCommand?, jsonEditing: Bool = false, jsonEditCommand: Workspace.JSONEditCommand? = nil, jsonSaveCommand: Workspace.JSONSaveCommand? = nil, markdownEditing: Bool = false, mdEditCommand: Workspace.MDEditCommand? = nil, mdSaveCommand: Workspace.MDSaveCommand? = nil) {
+            pending = (fileURL, markdown, documentKind, documentID, version, jsonTreeCommand, jsonEditing, jsonEditCommand, jsonSaveCommand, markdownEditing, mdEditCommand, mdSaveCommand)
             flush()
         }
 
@@ -178,6 +200,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     payload["editMode"] = job.jsonEditing
                 } else {
                     payload["markdown"] = job.markdown
+                    payload["mdEditing"] = job.markdownEditing
                 }
                 guard let data = try? JSONSerialization.data(withJSONObject: payload),
                       let json = String(data: data, encoding: .utf8) else { return }
@@ -214,6 +237,22 @@ struct MarkdownWebView: NSViewRepresentable {
                     webView.evaluateJavaScript("window.MDP?.requestSave('\(cmd.id.uuidString)');", completionHandler: nil)
                 }
             }
+
+            // Dispatch Markdown edit-mode command if the command state changed.
+            if let cmd = job.mdEditCommand, cmd.id != self.lastMDEditCommandID {
+                self.lastMDEditCommandID = cmd.id
+                if cmd.documentID?.payloadString == id && cmd.renderVersion == job.version {
+                    webView.evaluateJavaScript("window.MDP?.setMDEdit(\(cmd.editing));", completionHandler: nil)
+                }
+            }
+
+            // Dispatch Markdown save command if the command state changed.
+            if let cmd = job.mdSaveCommand, cmd.id != self.lastMDSaveCommandID {
+                self.lastMDSaveCommandID = cmd.id
+                if cmd.documentID?.payloadString == id && cmd.renderVersion == job.version {
+                    webView.evaluateJavaScript("window.MDP?.requestSaveMD('\(cmd.id.uuidString)');", completionHandler: nil)
+                }
+            }
         }
 
         // Only the bundled shell page may load in the frame; everything else is handled natively.
@@ -247,7 +286,10 @@ struct MarkdownWebView: NSViewRepresentable {
                     parent.jsonTreeCommand,
                     parent.jsonEditing,
                     parent.jsonEditCommand,
-                    parent.jsonSaveCommand
+                    parent.jsonSaveCommand,
+                    parent.markdownEditing,
+                    parent.mdEditCommand,
+                    parent.mdSaveCommand
                 )
             }
             flush()
@@ -290,6 +332,27 @@ struct MarkdownWebView: NSViewRepresentable {
                     let valid = (dict["valid"] as? Bool) ?? true
                     let error = dict["error"] as? String
                     parent.onJSONEditorState(payloadID, dirty, valid, error)
+                }
+            case "mdEditor":
+                // The live Markdown editor reports through this channel:
+                //   { kind:"state", documentID, dirty, length }           (throttled on change)
+                //   { kind:"saveRequest", documentID }                    (toolbar Save)
+                //   { kind:"save", requestID, documentID, ok, text }      (always ok:true)
+                //   { kind:"cancel", documentID }                         (toolbar Cancel)
+                guard let dict = message.body as? [String: Any] else { return }
+                let kind = dict["kind"] as? String ?? "state"
+                let payloadID = dict["documentID"] as? String
+                if kind == "save" {
+                    let ok = (dict["ok"] as? Bool) ?? false
+                    let text = dict["text"] as? String
+                    parent.onMDSaveResult(dict["requestID"] as? String, payloadID, ok, text)
+                } else if kind == "saveRequest" {
+                    parent.onMDSaveRequested(payloadID)
+                } else if kind == "cancel" {
+                    parent.onMDEditCancel(payloadID)
+                } else {
+                    let dirty = (dict["dirty"] as? Bool) ?? false
+                    parent.onMDEditorState(payloadID, dirty)
                 }
             default:
                 return

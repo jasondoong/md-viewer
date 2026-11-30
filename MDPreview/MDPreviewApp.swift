@@ -96,6 +96,19 @@ struct WorkspaceCommands: Commands {
         // enabled only when the current edit is both dirty and valid JSON; the web
         // layer validates and native performs the write. Pasted documents save to a
         // user-chosen path; file documents save back to the opened source file.
+        CommandMenu("Markdown") {
+            if workspace?.markdownEditing == true {
+                Button("Save Markdown…") { workspace?.requestMDSave() }
+                    .keyboardShortcut("s")
+                    .disabled(workspace == nil || workspace?.markdownEditDirty != true)
+                Button("Cancel Editing") { workspace?.requestMDEditCancel() }
+                    .disabled(workspace == nil)
+            } else {
+                Button("Edit Markdown") { workspace?.requestMDEditStart() }
+                    .disabled(workspace == nil || !(workspace?.canEditMarkdown ?? false))
+            }
+        }
+
         CommandMenu("JSON") {
             if workspace?.jsonEditing == true {
                 Button("Save JSON…") { workspace?.requestJSONSave() }

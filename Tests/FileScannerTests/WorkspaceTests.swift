@@ -2289,7 +2289,7 @@ final class WorkspaceTests: XCTestCase {
         // back to the original (exact to the filesystem's second granularity),
         // so any size/mtime-based check considers the file unchanged; only the
         // content digest detects it, and the save must still be refused.
-        let sameSize = "# A2\n"
+        let sameSize = "# B\n"
         XCTAssertEqual(sameSize.utf8.count, original.utf8.count)
         try Data(original.utf8).write(to: doc)
         let mtime = try XCTUnwrap(

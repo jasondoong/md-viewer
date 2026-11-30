@@ -1,6 +1,6 @@
 # MD Preview
 
-macOS 上的離線 Markdown、Mermaid 與 JSON 預覽器（SwiftUI + WKWebView）。開啟資料夾後，可在側欄樹狀瀏覽並快速切換檔案；也可貼上 JSON 預覽。這是預覽工具，不提供文件編輯或雲端同步。
+macOS 上的離線 Markdown、Mermaid 與 JSON 預覽器（SwiftUI + WKWebView）。開啟資料夾後，可在側欄樹狀瀏覽並快速切換檔案；也可貼上 JSON 預覽。這是預覽工具，提供 JSON 與 Markdown 源文編輯（寫回原檔），不提供雲端同步或遙測。
 
 支援 `.md`、`.markdown`、`.mdown`、`.mkd`、`.mkdn`、`.mdx`、`.mmd` 和 `.json`，副檔名不分大小寫。
 
@@ -39,6 +39,7 @@ Xcode 按 ⌘R 產生的 Debug 版在 `~/Library/Developer/Xcode/DerivedData/`�
 | --- | --- |
 | 開啟資料夾 | ⌘O、工具列按鈕，或把資料夾 / 支援的檔案拖進視窗 |
 | 貼上 JSON | ⇧⌘V 或工具列按鈕，輸入後按 Preview |
+| 編輯 Markdown / 儲存（⌘S）/ 取消 | Markdown 檔案的「Markdown」選單，編輯中 ⌘S 存回原檔 |
 | JSON 全部展開 / 收合 | View → Expand All / Collapse All |
 | 快速開啟（模糊搜尋） | ⌘P，↑↓ 選擇、Enter 開啟、Esc 關閉 |
 | 側欄篩選 | 側欄上方搜尋框 |

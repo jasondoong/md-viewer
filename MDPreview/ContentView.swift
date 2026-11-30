@@ -149,6 +149,17 @@ struct DetailView: View {
                     if docID == workspace.documentID?.payloadString { workspace.requestJSONSave() }
                 }, onJSONEditCancel: { docID in
                     if docID == workspace.documentID?.payloadString { workspace.requestJSONEditCancel() }
+                },
+                markdownEditing: workspace.markdownEditing,
+                mdEditCommand: workspace.mdEditCommand,
+                mdSaveCommand: workspace.mdSaveCommand,
+                onMDEditorState: { docID, dirty in workspace.handleMDEditorState(documentID: docID, dirty: dirty) },
+                onMDSaveResult: { requestID, docID, ok, text in
+                    workspace.handleMDSaveResult(requestID: requestID, documentID: docID, ok: ok, text: text)
+                }, onMDSaveRequested: { docID in
+                    if docID == workspace.documentID?.payloadString { workspace.requestMDSave() }
+                }, onMDEditCancel: { docID in
+                    if docID == workspace.documentID?.payloadString { workspace.requestMDEditCancel() }
                 }
             )
         } else if workspace.rootURL == nil {
@@ -206,6 +217,17 @@ struct DetailView: View {
                         if docID == workspace.documentID?.payloadString { workspace.requestJSONSave() }
                     }, onJSONEditCancel: { docID in
                         if docID == workspace.documentID?.payloadString { workspace.requestJSONEditCancel() }
+                    },
+                    markdownEditing: workspace.markdownEditing,
+                    mdEditCommand: workspace.mdEditCommand,
+                    mdSaveCommand: workspace.mdSaveCommand,
+                    onMDEditorState: { docID, dirty in workspace.handleMDEditorState(documentID: docID, dirty: dirty) },
+                    onMDSaveResult: { requestID, docID, ok, text in
+                        workspace.handleMDSaveResult(requestID: requestID, documentID: docID, ok: ok, text: text)
+                    }, onMDSaveRequested: { docID in
+                        if docID == workspace.documentID?.payloadString { workspace.requestMDSave() }
+                    }, onMDEditCancel: { docID in
+                        if docID == workspace.documentID?.payloadString { workspace.requestMDEditCancel() }
                     }
                 )
             }

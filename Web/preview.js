@@ -268,6 +268,38 @@
     requestSave(requestID) {
       if (typeof MDPJSONEditor === "undefined") return;
       MDPJSONEditor.requestSave(requestID);
+    },
+
+    // Toggle Markdown edit mode on the current document. `true` shows the editable
+    // source; `false` discards in-progress edits and restores the preview.
+    // No-op when the editor module is absent (older / non-WKWebView hosts).
+    setMDEdit(editing) {
+      if (typeof MDPMDEditor === "undefined") return;
+      if (editing) {
+        MDPMDEditor.enter(content, {
+          documentID: lastPayload ? lastPayload.documentID : null,
+          source: lastPayload ? (lastPayload.markdown || "") : ""
+        });
+      } else {
+        MDPMDEditor.exit();
+        // Re-render the document so the preview is restored (Markdown branch uses
+        // the current lastPayload; JSON documents have no Markdown to render).
+        if (lastPayload) {
+          if (lastPayload.kind === "markdown") {
+            renderDocument(lastPayload, false);
+          } else {
+            // Non-markdown, non-json: no-op (shouldn't happen, but be safe).
+          }
+        }
+      }
+    },
+
+    // Validate the live editor and report the result to the native side via the
+    // `mdEditor` message handler. No-op when the editor module or a live editor
+    // is absent.
+    requestSaveMD(requestID) {
+      if (typeof MDPMDEditor === "undefined") return;
+      MDPMDEditor.requestSave(requestID);
     }
   };
 
@@ -432,9 +464,20 @@
       return;
     }
 
-    // The Markdown branch: tear down any live JSON editor so it can't linger
-    // under the new (non-JSON) content.
+    // The Markdown branch: tear down any live editors so they can't linger under
+    // the new (non-edit) content.
     if (typeof MDPJSONEditor !== "undefined") MDPJSONEditor.exit();
+    if (typeof MDPMDEditor !== "undefined") MDPMDEditor.exit();
+
+    const mdEditing = !!payload.mdEditing;
+    if (mdEditing) {
+      // Edit mode: show the editable source instead of the rendered Markdown.
+      if (typeof MDPMDEditor !== "undefined") {
+        MDPMDEditor.enter(content, { documentID: payload.documentID, source: payload.markdown || "" });
+        return;
+      }
+      // Editor module absent: fall back to rendered Markdown (can't edit).
+    }
 
     const { frontMatter, body } = splitFrontMatter(payload.markdown || "");
     let html = "";

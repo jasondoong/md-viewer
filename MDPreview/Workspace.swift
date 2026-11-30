@@ -19,8 +19,9 @@ final class Workspace {
             guard selection != oldValue else { return }
             // Selecting a file ends any active pasted-document selection.
             if selection != nil { isPastedSelected = false }
-            // Switching documents abandons any in-progress JSON edit.
+            // Switching documents abandons any in-progress JSON or Markdown edit.
             endJSONEditing()
+            endMarkdownEditing()
             loadSelection()
         }
     }
@@ -64,6 +65,21 @@ final class Workspace {
         // into the next document.
         jsonEditorError = nil
         jsonEditBaseline = nil
+    }
+
+    /// Reset any in-progress Markdown edit when the active document changes, a new
+    /// folder is opened, or a JSON paste is submitted. Mirrors `endJSONEditing`:
+    /// discards dirty state, fires a transient notice only when the edit was
+    /// dirty, and clears the baseline. Does not fire an `editing:false` command
+    /// because the new document's identity/version already makes stale commands inert.
+    private func endMarkdownEditing() {
+        pendingMDSaveID = nil
+        guard markdownEditing || markdownEditDirty else { return }
+        jsonSaveNotice = markdownEditDirty ? "有未儲存變更已丟棄。" : nil
+        markdownEditing = false
+        markdownEditDirty = false
+        jsonSaveNotice = jsonSaveNotice // transient notice already set above
+        markdownEditBaseline = nil
     }
 
     /// The kind of the current document, derived from the selection's extension.
@@ -245,6 +261,170 @@ final class Workspace {
     var canEditJSON: Bool {
         guard documentKind == .json, jsonSizeLimitExceeded == nil else { return false }
         return markdown.utf8.count <= Self.editorTextLimit
+    }
+
+    // MARK: - Markdown edit
+
+    /// Whether the current Markdown document is in edit mode, plus the dirtiness
+    /// the web editor reports so the menu can enable or disable Save.
+    private(set) var markdownEditing = false
+    private(set) var markdownEditDirty = false
+
+    /// A snapshot of the source file of the current Markdown edit.
+    private(set) var markdownEditBaseline: JSONEditBaseline?
+    /// The dominant line-ending style at edit start ("\r\n" or "\n").
+    private(set) var markdownEOL: String = "\n"
+
+    struct MDEditCommand: Equatable, Identifiable {
+        let id: UUID
+        let documentID: DocumentID?
+        let renderVersion: Int
+        let editing: Bool
+    }
+    private(set) var mdEditCommand: MDEditCommand? = nil
+
+    struct MDSaveCommand: Equatable, Identifiable {
+        let id: UUID
+        let documentID: DocumentID?
+        let renderVersion: Int
+    }
+    private(set) var mdSaveCommand: MDSaveCommand? = nil
+    private var pendingMDSaveID: UUID?
+
+    /// Whether the current document can enter Markdown edit mode.
+    var canEditMarkdown: Bool {
+        guard let selection, let kind = documentKind, kind == .markdown,
+              loadError == nil else { return false }
+        guard !FileScanner.mermaidExtensions.contains(selection.pathExtension.lowercased()) else { return false }
+        return markdown.utf8.count <= Self.editorTextLimit
+    }
+
+    func requestMDEditStart() {
+        guard canEditMarkdown, !markdownEditing else { return }
+        markdownEditBaseline = captureMDEditBaseline()
+        markdownEOL = detectDominantEOL(from: markdown)
+        markdownEditing = true
+        jsonSaveNotice = nil
+        mdEditCommand = MDEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: true)
+    }
+
+    private func captureMDEditBaseline() -> JSONEditBaseline? {
+        guard !isPastedSelected, let selection else { return nil }
+        let resolved = selection.resolvingSymlinksInPath()
+        guard let root = rootURL,
+              isDescendant(resolved.path, of: root.resolvingSymlinksInPath().path) else { return nil }
+        let keys: Set<URLResourceKey> = [.totalFileSizeKey, .contentModificationDateKey]
+        let values = try? resolved.resourceValues(forKeys: keys)
+        return JSONEditBaseline(
+            resolvedPath: resolved.path,
+            size: values?.totalFileSize,
+            modificationDate: values?.contentModificationDate,
+            contentDigest: Data(SHA256.hash(data: Data(markdown.utf8)))
+        )
+    }
+
+    func requestMDEditCancel() {
+        guard markdownEditing else { return }
+        pendingMDSaveID = nil
+        markdownEditing = false
+        markdownEditDirty = false
+        jsonSaveNotice = nil
+        markdownEditBaseline = nil
+        mdEditCommand = MDEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
+    }
+
+    func requestMDSave() {
+        guard markdownEditing, markdownEditDirty else { return }
+        mdSaveCommand = MDSaveCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion)
+        pendingMDSaveID = mdSaveCommand?.id
+    }
+
+    func handleMDEditorState(documentID payloadID: String?, dirty: Bool) {
+        guard let current = documentID, payloadID == current.payloadString else { return }
+        markdownEditDirty = dirty
+    }
+
+    func handleMDSaveResult(requestID: String?, documentID payloadID: String?, ok: Bool, text: String?) {
+        guard markdownEditing, let currentDocument = documentID, let pending = pendingMDSaveID,
+              requestID == pending.uuidString,
+              let command = mdSaveCommand, command.id == pending,
+              command.documentID == currentDocument, command.renderVersion == renderVersion,
+              payloadID == currentDocument.payloadString else { return }
+        pendingMDSaveID = nil
+        // If the web editor reported failure (ok:false), consume the command.
+        // If the web reported success but native save fails later, keep the
+        // command so the user can retry.
+        guard let text else {
+            mdSaveCommand = nil
+            jsonSaveNotice = "無法儲存：Markdown 編輯器回報儲存失敗。"
+            return
+        }
+        saveMarkdown(text: text)
+    }
+
+    private func saveMarkdown(text: String) {
+        let data = Data(text.utf8)
+        guard data.count <= Self.editorTextLimit else {
+            jsonSaveNotice = "無法儲存：內容過大（\(data.count) 位元組），未儲存。"
+            return
+        }
+        let normalized = Self.normalizeEOL(data, to: markdownEOL)
+        guard let selection else {
+            jsonSaveNotice = "沒有可存取的檔案。"
+            return
+        }
+        let resolved = selection.resolvingSymlinksInPath()
+        guard let root = rootURL else {
+            jsonSaveNotice = "尚未開啟資料夾。"
+            return
+        }
+        guard isDescendant(resolved.path, of: root.resolvingSymlinksInPath().path) else {
+            jsonSaveNotice = "已拒絕儲存：目標位於目前資料夾外。"
+            return
+        }
+        switch verifySourceBeforeWrite(resolved: resolved) {
+        case .unchanged:
+            break
+        case .noBaseline:
+            jsonSaveNotice = "無法驗證檔案在編輯期間未被外部修改，已取消儲存。"
+            return
+        case .externallyChanged:
+            jsonSaveNotice = "檔案在編輯期間被外部修改，已取消儲存。"
+            return
+        }
+        do {
+            try Workspace.writeJSONData(normalized, to: resolved, writer: jsonWriter)
+            markdownEditing = false
+            markdownEditDirty = false
+            mdSaveCommand = nil
+            markdownEditBaseline = nil
+            loadContent(of: selection)
+            jsonSaveNotice = "已儲存 \(resolved.lastPathComponent)。"
+            mdEditCommand = MDEditCommand(id: UUID(), documentID: documentID, renderVersion: renderVersion, editing: false)
+        } catch {
+            jsonSaveNotice = "儲存失敗：\(error.localizedDescription)"
+        }
+    }
+
+    private func detectDominantEOL(from text: String) -> String {
+        let crlfCount = text.components(separatedBy: "\r\n").count - 1
+        let lfOnlyCount = text.components(separatedBy: "\n").count - 1 - crlfCount
+        let total = crlfCount + lfOnlyCount
+        if total == 0 { return "\n" }
+        if crlfCount > lfOnlyCount { return "\r\n" }
+        return "\n"
+    }
+
+    /// Normalize line endings in `data` to the target style `target`.
+    /// Converts CRLF→LF, then LFs→target; bare CRs are preserved as-is.
+    static func normalizeEOL(_ data: Data, to target: String) -> Data {
+        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        // Step 1: CRLF → LF (normalizes CRLF to LF)
+        var normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        // Step 2: LF → target (converts remaining LFs to target)
+        normalized = normalized.replacingOccurrences(of: "\n", with: target)
+        // Bare CRs are preserved as-is.
+        return Data(normalized.utf8)
     }
 
     func requestJSONEditStart() {
@@ -444,10 +624,17 @@ final class Workspace {
     /// Compare the current on-disk source (already symlink-resolved and verified
     /// inside the opened folder by the caller) against the edit-start baseline.
     private func verifySourceBeforeWrite(resolved: URL) -> SourceCheck {
-        guard let baseline = jsonEditBaseline else { return .noBaseline }
-        guard baseline.resolvedPath == resolved.path else { return .externallyChanged }
+        // Check whichever editing baseline is currently active.
+        let baseline: JSONEditBaseline?
+        if jsonEditing {
+            baseline = jsonEditBaseline
+        } else {
+            baseline = markdownEditBaseline
+        }
+        guard let bl = baseline else { return .noBaseline }
+        guard bl.resolvedPath == resolved.path else { return .externallyChanged }
         guard let digest = Self.currentContentDigest(of: resolved) else { return .externallyChanged }
-        return digest == baseline.contentDigest ? .unchanged : .externallyChanged
+        return digest == bl.contentDigest ? .unchanged : .externallyChanged
     }
 
     /// A sequential reader over the pre-save drift check's source file (plan D2).
@@ -639,8 +826,9 @@ final class Workspace {
         expanded = []
         recentFiles = []
         filter = ""
-        // A new folder abandons any in-progress JSON edit on the previous folder.
+        // A new folder abandons any in-progress JSON or Markdown edit on the previous folder.
         endJSONEditing()
+        endMarkdownEditing()
         selection = nil
         pendingAutoSelect = true
 
@@ -790,6 +978,7 @@ final class Workspace {
     func submitPastedJSON(_ text: String) {
         // A new submission abandons any in-progress edit on a previous document.
         endJSONEditing()
+        endMarkdownEditing()
         let id = UUID()
         pastedText = text
         pastedID = id
@@ -809,6 +998,7 @@ final class Workspace {
         guard let text = pastedText, pastedID != nil else { return }
         // Re-selecting the pasted document abandons any in-progress edit elsewhere.
         endJSONEditing()
+        endMarkdownEditing()
         isPastedSelected = true
         selection = nil
         markdown = text
@@ -905,7 +1095,7 @@ final class Workspace {
         // While editing, a folder-watch event for the current file must not reload its
         // content: that would clobber the on-disk source baseline the editor compares
         // against. The tree rescan below still runs so the sidebar stays fresh.
-        if let selection, !jsonEditing {
+        if let selection, !jsonEditing, !markdownEditing {
             let selectedPath = selection.resolvingSymlinksInPath().path
             let touched = paths.contains { path in
                 path == selection.path || URL(fileURLWithPath: path).resolvingSymlinksInPath().path == selectedPath

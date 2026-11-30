@@ -4,18 +4,18 @@
 
 ## 專案與範圍
 
-MD Preview 是 macOS 14+ 的離線 Markdown、Mermaid 和 JSON 預覽器，使用 SwiftUI 和 WKWebView；Xcode 專案採用 Xcode 16 同步資料夾。它是預覽工具，不提供文件編輯、雲端同步或遙測。`SPEC-JSON-PREVIEW.md` 記錄 JSON 功能的原始規格與階段，其狀態標示可能落後；以程式碼和實際驗證為準。
+MD Preview 是 macOS 14+ 的離線 Markdown、Mermaid 和 JSON 預覽器，使用 SwiftUI 和 WKWebView；Xcode 專案採用 Xcode 16 同步資料夾。它是預覽工具，提供 JSON 與 Markdown 源文編輯（寫回原檔），不提供雲端同步或遙測。`SPEC-JSON-PREVIEW.md` 記錄 JSON 功能的原始規格與階段，其狀態標示可能落後；以程式碼和實際驗證為準。
 
 ## 程式入口
 
 - `MDPreview/MDPreviewApp.swift`：視窗、選單與快捷鍵；`OpenRequests.swift`：Finder 開啟請求。
-- `Workspace.swift`：每個視窗的資料夾、選取、讀檔、貼上 JSON、重載、連結與導覽狀態；`FileScanner.swift`：掃描和讀取檔案；`FolderWatcher.swift`：FSEvents。
+- `Workspace.swift`：每個視窗的資料夾、選取、讀檔、貼上 JSON、Markdown 編輯、重載、連結與導覽狀態；`FileScanner.swift`：掃描和讀取檔案；`FolderWatcher.swift`：FSEvents。
 - `ContentView.swift`、`SidebarView.swift`、`QuickOpenView.swift`：主畫面、側欄與快速開啟。
-- `MarkdownWebView.swift`：WKWebView、原生橋接與 `mdpreview://` scheme；`Appearance.swift`：外觀設定。
-- `Web/`：共用預覽頁與離線相依資源；`preview.js` 依文件類型分派 Markdown 或 JSON，`json-preview.js` 處理 JSON 解析與格式化，`json-tree.js` 處理樹狀顯示；`.mmd` 由 Workspace 包成 Mermaid code fence。不要在子專案維護另一份 `Web/`。
+- `MarkdownWebView.swift`：WKWebView、原生橋接與 `mdpreview://` scheme；編輯狀態透過獨立 message handler 通道傳給 web 層；`Appearance.swift`：外觀設定。
+- `Web/`：共用預覽頁與離線相依資源；`preview.js` 依文件類型分派 Markdown 或 JSON，`md-editor.js` 處理 Markdown 源文編輯，`json-preview.js` 與 `json-editor.js` 處理 JSON 解析與編輯，`json-tree.js` 處理樹狀顯示；`.mmd` 由 Workspace 包成 Mermaid code fence。不要在子專案維護另一份 `Web/`。
 - `Support/Info.plist`：文件類型與 imported UTIs；`Samples/`：手動測試資料。
 
-目前掃描 `.md`、`.markdown`、`.mdown`、`.mkd`、`.mkdn`、`.mdx`、`.mmd` 和 `.json`。掃描略過隱藏項目、部分建置目錄及符號連結目錄，深度上限為 16；符號連結檔案可出現在側欄。JSON 檔案讀取上限為 50 MiB，貼上內容上限為 5 MiB，貼上內容只存在視窗記憶體中。選取檔案或提交貼上內容後，Workspace 遞增 `renderVersion`；web view 傳送文件類型、識別、內容、base 和捲動狀態給 `window.MDP.render`。
+目前掃描 `.md`、`.markdown`、`.mdown`、`.mkd`、`.mkdn`、`.mdx`、`.mmd` 和 `.json`。掃描略過隱藏項目、部分建置目錄及符號連結目錄，深度上限為 16；符號連結檔案可出現在側欄。JSON 檔案讀取上限為 50 MiB，貼上內容上限為 5 MiB，貼上內容只存在視窗記憶體中。選取檔案或提交貼上內容後，Workspace 遞增 `renderVersion`；web view 傳送文件類型、識別、內容、base 和捲動狀態給 `window.MDP.render`。Markdown 編輯上限為 5 MiB，編輯中 FSEvents 不會重載正在編輯的檔案。
 
 ## 維護約束
 

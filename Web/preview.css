@@ -469,6 +469,68 @@ html, body {
   outline-offset: 0;
   border-color: #0969da;
 }
+
+/* Markdown editor styles (same as JSON editor) */
+.markdown-body .md-editor {
+  display: flex;
+  flex-direction: column;
+  min-height: 60vh;
+}
+.markdown-body .md-editor-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.markdown-body .md-editor-btn {
+  font-size: 80%;
+  padding: 2px 10px;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  background: #f6f8fa;
+  color: #24292e;
+  cursor: pointer;
+}
+.markdown-body .md-editor-btn:hover {
+  background: #eef2f6;
+}
+.markdown-body .md-editor-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.markdown-body .md-editor-save {
+  font-weight: 600;
+  border-color: #0969da;
+  color: #0969da;
+}
+.markdown-body .md-editor-status {
+  font-size: 80%;
+  color: #24292e;
+  margin-left: auto;
+}
+.markdown-body .md-editor-textarea {
+  flex: 1 1 auto;
+  min-height: 50vh;
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  padding: 12px;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 85%;
+  line-height: 1.4;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+  background: #ffffff;
+  color: #24292e;
+  resize: vertical;
+}
+.markdown-body .md-editor-textarea:focus {
+  outline: 2px solid #0969da;
+  outline-offset: 0;
+  border-color: #0969da;
+}
 @media (prefers-color-scheme: dark) {
   .markdown-body .json-editor-btn {
     background: #21262d;
@@ -494,6 +556,32 @@ html, body {
     border-color: #30363d;
   }
   .markdown-body .json-editor-textarea:focus {
+    outline-color: #58a6ff;
+    border-color: #58a6ff;
+  }
+
+  /* Markdown editor dark mode overrides (only properties that differ from light mode) */
+  .markdown-body .md-editor-btn {
+    background: #21262d;
+    border-color: #30363d;
+    color: #c9d1d9;
+  }
+  .markdown-body .md-editor-btn:hover {
+    background: #30363d;
+  }
+  .markdown-body .md-editor-save {
+    border-color: #58a6ff;
+    color: #58a6ff;
+  }
+  .markdown-body .md-editor-status {
+    color: #c9d1d9;
+  }
+  .markdown-body .md-editor-textarea {
+    background: #0d1117;
+    color: #c9d1d9;
+    border-color: #30363d;
+  }
+  .markdown-body .md-editor-textarea:focus {
     outline-color: #58a6ff;
     border-color: #58a6ff;
   }
