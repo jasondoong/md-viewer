@@ -58,7 +58,9 @@ if [ "$coverage" = YES ]; then
 fi
 swift_status=0
 run_suite "$result_dir/swift.log" swift test "${swift_flags[@]}" || swift_status=1
-run_suite "$result_dir/web.log" node test/tree.test.js || true
+run_suite "$result_dir/web-tree.log" node test/tree.test.js || true
+run_suite "$result_dir/web-editor.log" node test/editor.test.js || true
+run_suite "$result_dir/web-md-editor.log" node test/md-editor.test.js || true
 ui_status=0
 run_suite "$result_dir/ui.log" xcodebuild test \
     -project MDPreview.xcodeproj \
@@ -76,7 +78,9 @@ swift_counts=$(awk '
     }
     END { if (found) print tests - failures - skipped, failures, skipped + 0 }
 ' "$result_dir/swift.log")
-web_counts=$(awk '/^[[:space:]]*Passed: [0-9]+[[:space:]]+Failed: [0-9]+/ { print $2, $4, 0 }' "$result_dir/web.log")
+web_tree_counts=$(awk '/^[[:space:]]*Passed: [0-9]+[[:space:]]+Failed: [0-9]+/ { print $2, $4, 0 }' "$result_dir/web-tree.log")
+web_editor_counts=$(awk '/^[[:space:]]*Passed: [0-9]+[[:space:]]+Failed: [0-9]+/ { print $2, $4, 0 }' "$result_dir/web-editor.log")
+web_md_editor_counts=$(awk '/^[[:space:]]*Passed: [0-9]+[[:space:]]+Failed: [0-9]+/ { print $2, $4, 0 }' "$result_dir/web-md-editor.log")
 ui_counts=""
 if [ -d "$result_bundle" ]; then
     ui_counts=$(xcrun xcresulttool get test-results summary --path "$result_bundle" --format json |
@@ -87,7 +91,9 @@ fi
 
 printf '\n=== Test summary ===\n'
 print_counts Swift "$swift_counts"
-print_counts Web "$web_counts"
+print_counts "Web tree" "$web_tree_counts"
+print_counts "Web editor" "$web_editor_counts"
+print_counts "Web md-editor" "$web_md_editor_counts"
 print_counts "macOS UI" "$ui_counts"
 if [ "$summary_complete" -eq 1 ]; then
     print_counts Total "$total_passed $total_failed $total_skipped"

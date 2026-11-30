@@ -259,11 +259,211 @@ final class MDPreviewUITests: XCTestCase {
         app.typeKey(.escape, modifierFlags: [])
     }
 
+    func testMarkdownEditMenuEnableConditions() throws {
+        // P2 (mirrors E1 for the "Markdown" menu, plan §4.4): the Markdown
+        // menu shows "Edit Markdown" when a live editor is NOT active (enabled
+        // only for an editable markdown selection), and switches to
+        // "Save Markdown… / Cancel Editing" while editing. "Save Markdown…" is
+        // enabled only when the editor reports dirty (markdown has no validity
+        // concept). A .mmd selection keeps "Edit Markdown" disabled (mermaid
+        // is preview-only, plan §2.2).
+        let originalInput = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        let asciiInput = TISCopyCurrentASCIICapableKeyboardInputSource().takeRetainedValue()
+        XCTAssertEqual(TISSelectInputSource(asciiInput), noErr)
+        defer { TISSelectInputSource(originalInput) }
+
+        // Part A: an editable .md file — the full enable-conditions lifecycle.
+        let root = try makeFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "# Start".write(to: root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        let app = launch(in: root)
+        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 10))
+        let mdMenuBarItem = app.menuBarItems["Markdown"]
+        XCTAssertTrue(mdMenuBarItem.waitForExistence(timeout: 10))
+        let mdItems = mdMenuBarItem.menuItems
+
+        // Phase 1: not editing — the menu offers "Edit Markdown" (enabled);
+        // "Save Markdown…" / "Cancel Editing" must not exist at all.
+        mdMenuBarItem.click()
+        let editItem = mdItems["Edit Markdown"]
+        XCTAssertTrue(editItem.waitForExistence(timeout: 5))
+        XCTAssertTrue(editItem.isEnabled)
+        XCTAssertFalse(mdItems["Save Markdown…"].exists, "Save Markdown… must not exist while not editing")
+        XCTAssertFalse(mdItems["Cancel Editing"].exists, "Cancel Editing must not exist while not editing")
+        app.typeKey(.escape, modifierFlags: []) // dismiss the menu
+
+        // Phase 2: editing, pristine (not dirty) — "Save Markdown…" exists but
+        // is disabled; the menu has switched to the editing branch.
+        mdMenuBarItem.click()
+        editItem.click() // executes "Edit Markdown"; the menu closes automatically
+        // The web editor builds its toolbar; wait for its Save button.
+        let webSave = app.webViews.buttons["Save Markdown"]
+        XCTAssertTrue(webSave.waitForExistence(timeout: 10))
+        mdMenuBarItem.click()
+        let saveItem = mdItems["Save Markdown…"]
+        XCTAssertTrue(saveItem.waitForExistence(timeout: 5))
+        XCTAssertFalse(saveItem.isEnabled, "Save must be disabled for a pristine draft")
+        let cancelItem = mdItems["Cancel Editing"]
+        XCTAssertTrue(cancelItem.isEnabled)
+        XCTAssertFalse(mdItems["Edit Markdown"].exists, "menu must be in the editing branch")
+        app.typeKey(.escape, modifierFlags: [])
+
+        // Phase 3: dirty — replace the whole text with different content
+        // (select all, then type). Markdown has no validity concept, so any
+        // change enables Save.
+        let preview = app.webViews.firstMatch
+        focusMDEditor(app: app, preview: preview)
+        app.typeKey("a", modifierFlags: .command) // ⌘A: select all in the editor
+        app.typeText("# Edited") // replace the selection: dirty
+        XCTAssertTrue(eventually({ webSave.isEnabled }), "web editor Save should be enabled for a dirty draft")
+        Thread.sleep(forTimeInterval: 0.3) // let native apply the posted state
+        mdMenuBarItem.click()
+        XCTAssertTrue(saveItem.waitForExistence(timeout: 5))
+        XCTAssertTrue(saveItem.isEnabled, "Save must be enabled when editing + dirty")
+        app.typeKey(.escape, modifierFlags: [])
+        app.terminate()
+
+        // Part B: a .mmd-only folder — the auto-selected mermaid document keeps
+        // "Edit Markdown" disabled (fence round-trip exclusion).
+        let mmdRoot = try makeFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: mmdRoot) }
+        try "graph TD; A-->B".write(to: mmdRoot.appendingPathComponent("diagram.mmd"), atomically: true, encoding: .utf8)
+        let app2 = launch(in: mmdRoot)
+        defer { app2.terminate() }
+        let md2 = app2.menuBarItems["Markdown"]
+        XCTAssertTrue(md2.waitForExistence(timeout: 10))
+        md2.click()
+        let edit2 = md2.menuItems["Edit Markdown"]
+        XCTAssertTrue(edit2.waitForExistence(timeout: 5))
+        XCTAssertFalse(edit2.isEnabled, "Edit Markdown must be disabled for a .mmd selection")
+        XCTAssertFalse(md2.menuItems["Save Markdown…"].exists)
+        app2.typeKey(.escape, modifierFlags: [])
+    }
+
+    func testMarkdownEditSave() throws {
+        // P3 (end-to-end, plan §6): edit the selected markdown file and save —
+        // the disk holds exactly the edited text, the preview re-renders the
+        // saved content, and the menu leaves the editing branch.
+        let originalInput = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        let asciiInput = TISCopyCurrentASCIICapableKeyboardInputSource().takeRetainedValue()
+        XCTAssertEqual(TISSelectInputSource(asciiInput), noErr)
+        defer { TISSelectInputSource(originalInput) }
+        let root = try makeFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let doc = root.appendingPathComponent("README.md")
+        try "# Original".write(to: doc, atomically: true, encoding: .utf8)
+        let app = launch(in: root)
+        defer { app.terminate() }
+        XCTAssertTrue(app.webViews.staticTexts["Original"].firstMatch.waitForExistence(timeout: 10))
+
+        let mdMenuBarItem = app.menuBarItems["Markdown"]
+        XCTAssertTrue(mdMenuBarItem.waitForExistence(timeout: 10))
+        let mdItems = mdMenuBarItem.menuItems
+
+        // Enter edit mode through the menu and wait for the web editor toolbar.
+        mdMenuBarItem.click()
+        mdItems["Edit Markdown"].click()
+        let webSave = app.webViews.buttons["Save Markdown"]
+        XCTAssertTrue(webSave.waitForExistence(timeout: 10))
+
+        // Replace the whole text with different content.
+        let preview = app.webViews.firstMatch
+        focusMDEditor(app: app, preview: preview)
+        app.typeKey("a", modifierFlags: .command)
+        app.typeText("# Saved heading")
+        XCTAssertTrue(eventually({ webSave.isEnabled }), "editor should be dirty after typing")
+        Thread.sleep(forTimeInterval: 0.3) // let native apply the posted state
+
+        // Save through the menu.
+        mdMenuBarItem.click()
+        let saveItem = mdItems["Save Markdown…"]
+        XCTAssertTrue(saveItem.waitForExistence(timeout: 5))
+        XCTAssertTrue(saveItem.isEnabled)
+        saveItem.click()
+
+        // The preview shows the saved content and the disk holds exactly the
+        // edited text (the preview update only happens after the write).
+        XCTAssertTrue(app.webViews.staticTexts["Saved heading"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "# Saved heading")
+
+        // Out of edit mode: the menu is back on the Edit branch.
+        mdMenuBarItem.click()
+        XCTAssertTrue(mdItems["Edit Markdown"].waitForExistence(timeout: 5))
+        XCTAssertFalse(mdItems["Save Markdown…"].exists, "menu must be out of the editing branch after save")
+        XCTAssertFalse(mdItems["Cancel Editing"].exists)
+        app.typeKey(.escape, modifierFlags: [])
+    }
+
+    func testMarkdownEditCancelRestoresPreview() throws {
+        // P2 (mirrors testJSONEditCancelRestoresPreview for markdown): the web
+        // editor's Cancel button must leave edit mode on the native side too —
+        // the preview is restored with the original content, the file on disk
+        // is untouched, and the menu is back on the "Edit Markdown" branch.
+        let originalInput = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        let asciiInput = TISCopyCurrentASCIICapableKeyboardInputSource().takeRetainedValue()
+        XCTAssertEqual(TISSelectInputSource(asciiInput), noErr)
+        defer { TISSelectInputSource(originalInput) }
+        let root = try makeFixtureFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let doc = root.appendingPathComponent("README.md")
+        try "# Original content".write(to: doc, atomically: true, encoding: .utf8)
+        let app = launch(in: root)
+        defer { app.terminate() }
+        XCTAssertTrue(app.webViews.staticTexts["Original content"].firstMatch.waitForExistence(timeout: 10))
+
+        let mdMenuBarItem = app.menuBarItems["Markdown"]
+        XCTAssertTrue(mdMenuBarItem.waitForExistence(timeout: 10))
+        let mdItems = mdMenuBarItem.menuItems
+
+        // Enter edit mode through the menu and wait for the web editor toolbar.
+        mdMenuBarItem.click()
+        mdItems["Edit Markdown"].click()
+        let webSave = app.webViews.buttons["Save Markdown"]
+        XCTAssertTrue(webSave.waitForExistence(timeout: 10))
+        let webCancel = app.webViews.buttons["Cancel editing"]
+        XCTAssertTrue(webCancel.waitForExistence(timeout: 10))
+
+        // Make a dirty change, then cancel from the web editor's own button.
+        let preview = app.webViews.firstMatch
+        focusMDEditor(app: app, preview: preview)
+        app.typeKey("a", modifierFlags: .command)
+        app.typeText("# Changed but not saved")
+        XCTAssertTrue(eventually({ webSave.isEnabled }), "editor should be dirty after typing")
+        webCancel.click()
+        XCTAssertTrue(eventually({ !webSave.exists }), "the web editor is torn down after cancel")
+
+        // The preview is restored with the original content (not blank) and the
+        // file on disk is unchanged.
+        XCTAssertTrue(app.webViews.staticTexts["Original content"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "# Original content")
+
+        // Native must be out of edit mode: the menu is back on the "Edit
+        // Markdown" branch — no "Save Markdown…" / "Cancel Editing" items.
+        mdMenuBarItem.click()
+        XCTAssertTrue(mdItems["Edit Markdown"].waitForExistence(timeout: 5))
+        XCTAssertFalse(mdItems["Save Markdown…"].exists, "menu must be out of the editing branch after cancel")
+        XCTAssertFalse(mdItems["Cancel Editing"].exists)
+        app.typeKey(.escape, modifierFlags: [])
+    }
+
     private func focusJSONEditor(app: XCUIApplication, preview: XCUIElement) {
         // The editor textarea (aria-label "JSON source editor") may be exposed as a
         // text field; otherwise a center click on the web view still lands in the
         // textarea (the toolbar occupies only a thin band at the top).
         let field = app.webViews.textFields["JSON source editor"]
+        if field.waitForExistence(timeout: 2) {
+            field.click()
+        } else {
+            preview.click()
+        }
+    }
+
+    private func focusMDEditor(app: XCUIApplication, preview: XCUIElement) {
+        // The editor textarea (aria-label "Markdown source editor") may be
+        // exposed as a text field; otherwise a center click on the web view
+        // still lands in the textarea (the toolbar occupies only a thin band
+        // at the top).
+        let field = app.webViews.textFields["Markdown source editor"]
         if field.waitForExistence(timeout: 2) {
             field.click()
         } else {

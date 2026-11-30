@@ -1707,6 +1707,1112 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.markdown, #""hello""#)
     }
 
+    // MARK: - Markdown edit (md_edit_plan.md P2/P3/P4)
+    //
+    // These tests are written against the plan before any implementation
+    // exists: they are EXPECTED TO FAIL (red) because the referenced API —
+    // canEditMarkdown / markdownEditing / markdownEditDirty / mdEditCommand /
+    // mdSaveCommand / requestMDEditStart / requestMDEditCancel / requestMDSave
+    // / handleMDEditorState / handleMDSaveResult / markdownEditBaseline /
+    // markdownEOL / normalizeEOL — does not exist yet. They mirror the JSON
+    // edit test group above (C1–D5, E2) one-to-one, per the plan's mapping
+    // table (§3) and test plan (§6).
+
+    @MainActor
+    func testMarkdownEditEnableConditions() async throws {
+        // P2: canEditMarkdown covers the editable markdown extensions (.md
+        // .markdown .mdown .mkd .mkdn .mdx), excludes .mmd (mermaid is
+        // preview-only; saving would round-trip through the ```mermaid fence),
+        // and requires a loaded document within the editor text limit. .json
+        // selections, pasted documents, and a missing selection are never
+        // offered for markdown editing.
+        let md = try write("README.md", "# hello")
+        let alt = try write("alt.markdown", "alt")
+        let mmd = try write("diagram.mmd", "graph TD; A-->B")
+        let json = try write("data.json", "{\"a\":1}")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // No selection: nothing to edit.
+        workspace.selection = nil
+        XCTAssertNil(workspace.documentID)
+        XCTAssertNil(workspace.documentKind)
+        XCTAssertFalse(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.mdEditCommand)
+
+        // A regular .md file is editable.
+        workspace.select(md)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertTrue(workspace.canEditMarkdown)
+
+        // Alternate markdown extensions are editable too.
+        workspace.select(alt)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+
+        // .mmd is previewed as markdown but is never editable (fence round-trip).
+        workspace.select(mmd)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertFalse(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.mdEditCommand)
+
+        // JSON selection: not a markdown document.
+        workspace.select(json)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertFalse(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.mdEditCommand)
+
+        // A missing file fails to load: there is no content to edit.
+        workspace.select(root.appendingPathComponent("missing.md"))
+        XCTAssertNotNil(workspace.loadError)
+        XCTAssertFalse(workspace.canEditMarkdown)
+
+        // Pasted document: always JSON, never a markdown file.
+        workspace.submitPastedJSON("{\"p\":1}")
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertFalse(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.mdEditCommand)
+    }
+
+    @MainActor
+    func testOversizedMarkdownCannotEdit() async throws {
+        // §2.1: a markdown file above the editor text limit (5 MiB) loads
+        // normally but is never offered for editing; requestMDEditStart is a
+        // no-op (mirrors canEditJSON's behavior for editorTextLimit).
+        let text = String(repeating: "a", count: Workspace.editorTextLimit + 1)
+        let large = try write("large.md", text)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(large)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertNil(workspace.jsonSizeLimitExceeded)
+        XCTAssertEqual(workspace.markdown.utf8.count, Workspace.editorTextLimit + 1)
+        XCTAssertFalse(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.mdEditCommand)
+    }
+
+    @MainActor
+    func testRequestMDEditStartSetsStateAndCommand() async throws {
+        // P2 (mirrors C4): entering edit mode on a markdown selection sets the
+        // native editing state and emits a one-shot `editing: true` command
+        // whose identity and render version match the current document.
+        let doc = try write("notes.md", "# hello\n")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        // Before starting: no edit state, no pending command.
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.mdEditCommand)
+        let expectedID = workspace.documentID
+        let expectedVersion = workspace.renderVersion
+        workspace.requestMDEditStart()
+        // After starting: native state flips to editing and the one-shot
+        // command carries the current document identity and render version.
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertEqual(workspace.mdEditCommand?.editing, true)
+        XCTAssertEqual(workspace.mdEditCommand?.documentID, expectedID)
+        XCTAssertEqual(workspace.mdEditCommand?.renderVersion, expectedVersion)
+        // The command still matches the current document (nothing reloaded in
+        // between).
+        XCTAssertEqual(workspace.mdEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.mdEditCommand?.renderVersion, workspace.renderVersion)
+    }
+
+    @MainActor
+    func testRequestMDEditStartIsIdempotentAndNonMarkdownNoop() async throws {
+        // P2 (mirrors C5): requestMDEditStart is idempotent while editing —
+        // repeated calls do not emit a new command or change its id — and it
+        // is a no-op for a non-markdown document.
+        let json = try write("data.json", "{\"a\":1}")
+        let doc = try write("notes.md", "# hello\n")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Non-markdown selection: start is a no-op (no edit state, no command).
+        workspace.select(json)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertFalse(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.mdEditCommand)
+
+        // Markdown selection: the first call starts editing and emits one command.
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        let first = workspace.mdEditCommand
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first?.editing, true)
+        XCTAssertEqual(first?.documentID, workspace.documentID)
+        XCTAssertEqual(first?.renderVersion, workspace.renderVersion)
+
+        // Repeated calls while editing: the same command (same id) is preserved;
+        // no new command is emitted.
+        workspace.requestMDEditStart()
+        workspace.requestMDEditStart()
+        XCTAssertEqual(workspace.mdEditCommand, first)
+        XCTAssertEqual(workspace.mdEditCommand?.id, first?.id)
+        XCTAssertEqual(workspace.mdEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.mdEditCommand?.renderVersion, workspace.renderVersion)
+        XCTAssertTrue(workspace.markdownEditing)
+    }
+
+    @MainActor
+    func testMDEditStartCapturesBaselineAndEOL() async throws {
+        // P2/P4 (mirrors D1 + plan §4.2): entering markdown edit mode records
+        // the shared edit-start baseline (symlink-resolved path, size,
+        // modification date, and the authoritative SHA-256 content digest of
+        // the loaded text) and captures the file's dominant EOL
+        // (markdownEOL) so a later save can normalize the edited text back to
+        // the file's style.
+        let original = "# A\nline 1\nline 2\n"
+        let doc = try write("notes.md", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.markdownEditBaseline)
+
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        let baseline = try XCTUnwrap(workspace.markdownEditBaseline)
+
+        // The baseline targets the symlink-resolved source file.
+        let resolved = doc.resolvingSymlinksInPath()
+        XCTAssertEqual(baseline.resolvedPath, resolved.path)
+        // Size and modification date match the file on disk at edit start.
+        let onDisk = try resolved.resourceValues(forKeys: [.totalFileSizeKey, .contentModificationDateKey])
+        XCTAssertEqual(baseline.size, onDisk.totalFileSize)
+        XCTAssertEqual(baseline.modificationDate, onDisk.contentModificationDate)
+        // The content digest is the SHA-256 of the content the editor started from.
+        XCTAssertEqual(baseline.contentDigest, Data(SHA256.hash(data: Data(original.utf8))))
+
+        // A pure LF file captures "\n".
+        XCTAssertEqual(workspace.markdownEOL, "\n")
+
+        // Leaving edit mode releases the baseline (no stale snapshot lingers).
+        workspace.requestMDEditCancel()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.markdownEditBaseline)
+
+        // A pure CRLF file captures "\r\n".
+        let crlf = try write("crlf.md", "# A\r\nline 1\r\n")
+        workspace.select(crlf)
+        XCTAssertEqual(workspace.markdown, "# A\r\nline 1\r\n")
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertEqual(workspace.markdownEOL, "\r\n")
+        XCTAssertNotNil(workspace.markdownEditBaseline)
+        workspace.requestMDEditCancel()
+
+        // A mixed file captures the majority style (3 CRLF vs 1 LF).
+        let mixed = try write("mixed.md", "a\r\nb\r\nc\nd\r\n")
+        workspace.select(mixed)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertEqual(workspace.markdownEOL, "\r\n")
+        workspace.requestMDEditCancel()
+    }
+
+    @MainActor
+    func testRequestMDSaveOnlyWhenEditingDirty() async throws {
+        // P3 (mirrors C6, minus validity): requestMDSave emits a one-shot save
+        // command only while the editor is active and dirty. Markdown has no
+        // validity concept (plan §2.2), so there is no valid gate.
+        let doc = try write("notes.md", "# hello\n")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Not editing yet: saving is a no-op (no command).
+        XCTAssertFalse(workspace.markdownEditing)
+        workspace.requestMDSave()
+        XCTAssertNil(workspace.mdSaveCommand)
+
+        // Editing but pristine (not dirty): saving is a no-op (no command).
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        workspace.requestMDSave()
+        XCTAssertNil(workspace.mdSaveCommand)
+
+        // Editing + dirty: a save command is emitted with the current document
+        // identity and render version.
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        workspace.requestMDSave()
+        XCTAssertNotNil(workspace.mdSaveCommand)
+        XCTAssertEqual(workspace.mdSaveCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.mdSaveCommand?.renderVersion, workspace.renderVersion)
+    }
+
+    @MainActor
+    func testMDEditCancelDiscardsDraftAndEmitsExitCommand() async throws {
+        // P2 (mirrors C7): cancelling a markdown edit discards the in-progress
+        // draft without writing anything: the native editing/dirty state resets
+        // and a one-shot `editing: false` command is emitted carrying the
+        // current document identity and render version, while the original
+        // file's bytes on disk stay unchanged.
+        let original = "# A\nbefore\n"
+        let doc = try write("notes.md", original)
+        let originalBytes = try Data(contentsOf: doc)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and simulate the web editor reporting a dirty draft.
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertEqual(workspace.mdEditCommand?.editing, true)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // Cancel: editing and dirty reset, and an `editing: false` command is
+        // emitted for the current document.
+        workspace.requestMDEditCancel()
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        // An explicit cancel is the user's own action, so the "unsaved changes
+        // discarded" notice must not fire here (it is reserved for implicit
+        // document/folder/paste switches).
+        XCTAssertNil(workspace.jsonSaveNotice)
+        XCTAssertNotNil(workspace.mdEditCommand)
+        XCTAssertEqual(workspace.mdEditCommand?.editing, false)
+        XCTAssertEqual(workspace.mdEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.mdEditCommand?.renderVersion, workspace.renderVersion)
+
+        // No write happened: the original file's bytes are unchanged.
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+    }
+
+    @MainActor
+    func testMDEditorStateAppliesOnlyToCurrentDocumentID() async throws {
+        // P2 (mirrors C8): a state report from the web editor is applied only
+        // when its documentID matches the current document, so a stale async
+        // report (delivered after the selection changed) cannot move the dirty
+        // state that enables "Save Markdown…".
+        let a = try write("a.md", "# A\n")
+        let b = try write("b.md", "# B\n")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Current document is A, in edit mode.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+
+        // A stale report for another document (B) must not change A's state.
+        let bID = Workspace.DocumentID.file(path: b.standardizedFileURL.path).payloadString
+        XCTAssertNotEqual(bID, aID)
+        workspace.handleMDEditorState(documentID: bID, dirty: true)
+        XCTAssertFalse(workspace.markdownEditDirty)
+
+        // A report with no identity is ignored as well.
+        workspace.handleMDEditorState(documentID: nil, dirty: true)
+        XCTAssertFalse(workspace.markdownEditDirty)
+
+        // A's own report is applied.
+        workspace.handleMDEditorState(documentID: aID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // After switching to B, a late report for A must not change B's dirty
+        // state either (the stale async report the gate exists to stop).
+        workspace.select(b)
+        XCTAssertEqual(workspace.documentID?.payloadString, bID)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        workspace.handleMDEditorState(documentID: aID, dirty: true)
+        XCTAssertFalse(workspace.markdownEditDirty)
+    }
+
+    @MainActor
+    func testMDSaveResultFailureShowsNoticeKeepsEditingAndDoesNotWrite() async throws {
+        // P3 (mirrors C9): a failed save result (ok:false or missing text)
+        // surfaces an unable-to-save notice, retains the editing session (the
+        // user can retry), and writes nothing — the original file's bytes on
+        // disk stay unchanged.
+        let original = "# A\nbefore\n"
+        let doc = try write("notes.md", original)
+        let originalBytes = try Data(contentsOf: doc)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and simulate the web editor reporting a dirty draft.
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // A failed save: an unable-to-save notice is shown.
+        workspace.requestMDSave()
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: false, text: nil)
+        XCTAssertNotNil(workspace.jsonSaveNotice)
+        XCTAssertEqual(workspace.jsonSaveNotice?.hasPrefix("無法儲存："), true,
+                       "unexpected failure notice: \(workspace.jsonSaveNotice ?? "nil")")
+
+        // Editing is retained so the user can retry; nothing was written, and
+        // the save request was consumed (no write happened for it).
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+        XCTAssertNil(workspace.mdSaveCommand)
+    }
+
+    @MainActor
+    func testMDSaveFileHappyPathWritesReloadsAndLeavesEditing() async throws {
+        // P3 (mirrors C10 + D5): the file save happy path writes the edited
+        // text atomically to the original file, reloads the document content
+        // from disk, leaves edit mode with a success notice, and advances the
+        // render version so the web layer re-renders the saved content.
+        let original = "# A\nbefore\n"
+        let saved = "# A\nafter\n"
+        let doc = try write("notes.md", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        let payloadID = workspace.documentID?.payloadString
+
+        // Enter edit mode and report dirty state, as the web editor would; the
+        // render version before the save is captured so its increment is measurable.
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        let versionBefore = workspace.renderVersion
+
+        // The save request is emitted (editing+dirty guard passes) and the web
+        // layer reports the full text back for the native write.
+        workspace.requestMDSave()
+        XCTAssertNotNil(workspace.mdSaveCommand)
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: saved)
+
+        // Atomic write: the original file now holds exactly the saved bytes.
+        XCTAssertEqual(try Data(contentsOf: doc), Data(saved.utf8))
+
+        // Document reloaded from disk: in-memory content matches the saved text
+        // and no load error is reported.
+        XCTAssertEqual(workspace.markdown, saved)
+        XCTAssertNil(workspace.loadError)
+
+        // Edit mode left: state reset, no pending save, the baseline released,
+        // and the success notice names the file.
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        XCTAssertNil(workspace.mdSaveCommand)
+        XCTAssertNil(workspace.markdownEditBaseline)
+        XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 notes.md。")
+
+        // Render version advanced exactly once for the reload, and the emitted
+        // exit command is gated on the same document with the new version so
+        // the web layer cannot act on a stale document.
+        XCTAssertEqual(workspace.renderVersion, versionBefore + 1)
+        XCTAssertEqual(workspace.mdEditCommand?.editing, false)
+        XCTAssertEqual(workspace.mdEditCommand?.documentID, workspace.documentID)
+        XCTAssertEqual(workspace.mdEditCommand?.renderVersion, workspace.renderVersion)
+
+        // Re-editing resumes on the same document identity (the identity the
+        // web editor keys its store by), seeded from the reloaded — saved —
+        // text, gated on the post-save render version.
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertEqual(workspace.mdEditCommand?.editing, true)
+        XCTAssertEqual(workspace.mdEditCommand?.documentID?.payloadString, payloadID)
+        XCTAssertEqual(workspace.markdown, saved)
+        XCTAssertEqual(workspace.mdEditCommand?.renderVersion, workspace.renderVersion)
+    }
+
+    @MainActor
+    func testMDSaveRefusesSymlinkEscapingRoot() async throws {
+        // P3 (mirrors C11): save boundary — a selection whose resolved symlink
+        // escapes the opened folder is refused: no bytes are written (the
+        // external target stays unchanged), an explicit refusal notice is
+        // shown, and the editing session is retained so the user can retry or
+        // cancel.
+        let original = "# A\n"
+        let external = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".md")
+        let externalBytes = Data("# external\n".utf8)
+        try externalBytes.write(to: external)
+        defer { try? FileManager.default.removeItem(at: external) }
+        let doc = try write("notes.md", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        let payloadID = workspace.documentID?.payloadString
+        let versionBefore = workspace.renderVersion
+
+        // Enter edit mode and report a dirty draft, as the web editor would.
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // While editing, an external actor replaces the selected in-root file
+        // with a symlink that escapes the opened folder. The selection URL is
+        // unchanged.
+        try FileManager.default.removeItem(at: doc)
+        try FileManager.default.createSymbolicLink(at: doc, withDestinationURL: external)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: doc.path), external.path)
+
+        // Save: the resolved target sits outside root, so the write must be
+        // refused.
+        workspace.requestMDSave()
+        let pendingSave = workspace.mdSaveCommand
+        XCTAssertNotNil(pendingSave)
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "# A\nchanged\n")
+
+        // Explicit refusal notice naming the boundary violation.
+        XCTAssertEqual(workspace.jsonSaveNotice, "已拒絕儲存：目標位於目前資料夾外。")
+
+        // Nothing was written: the external target's bytes are unchanged, and
+        // the in-root path is still the escaping symlink (not replaced or
+        // overwritten).
+        XCTAssertEqual(try Data(contentsOf: external), externalBytes)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: doc.path), external.path)
+
+        // The rejected save is not re-emitted as a new command; the editing
+        // session is retained; no reload or render advance happened.
+        XCTAssertEqual(workspace.mdSaveCommand, pendingSave)
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+    }
+
+    @MainActor
+    func testMDSaveRefusesBaselineDriftAndKeepsEditing() async throws {
+        // P3 (mirrors D2): before writing, a file save must prove the source is
+        // unchanged since edit start by comparing a fresh, bounded read of the
+        // current on-disk content against the edit-start baseline digest. Every
+        // form of drift — an external rewrite (even a same-size rewrite with
+        // the modification date restored), a missing or unreadable file, a
+        // changed resolved path, or growth beyond the editor text limit —
+        // refuses the save without writing; the editing session and the
+        // baseline are preserved so the user can retry or cancel, and no
+        // reload/render happens.
+        let original = "# A\n"
+        let doc = try write("notes.md", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.markdown, original)
+        let payloadID = try XCTUnwrap(workspace.documentID).payloadString
+        let versionBefore = workspace.renderVersion
+
+        // Enter edit mode with a captured baseline and report dirty, as the
+        // web editor would.
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        let baseline = try XCTUnwrap(workspace.markdownEditBaseline)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // Drive one save attempt and return the command that was pending when
+        // the result arrived, so each phase can assert the refused save is not
+        // re-emitted or cleared.
+        let driveSave: () -> Workspace.MDSaveCommand? = {
+            workspace.requestMDSave()
+            let pending = workspace.mdSaveCommand
+            XCTAssertNotNil(pending)
+            workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: "# A\nchanged\n")
+            return pending
+        }
+        // The shared refusal assertions: drift notice, editing session and
+        // baseline preserved, content not reloaded, no render advance.
+        let assertRefused: () -> Void = {
+            XCTAssertEqual(workspace.jsonSaveNotice, "檔案在編輯期間被外部修改，已取消儲存。")
+            XCTAssertTrue(workspace.markdownEditing)
+            XCTAssertTrue(workspace.markdownEditDirty)
+            XCTAssertEqual(workspace.markdownEditBaseline, baseline)
+            XCTAssertEqual(workspace.markdown, original)
+            XCTAssertNil(workspace.loadError)
+            XCTAssertEqual(workspace.renderVersion, versionBefore)
+        }
+
+        // Phase 1: an external rewrite with different content (and size) while
+        // editing. The save is refused and nothing is written.
+        let rewritten = "# B\nmuch longer\n"
+        try Data(rewritten.utf8).write(to: doc)
+        let pending1 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try Data(contentsOf: doc), Data(rewritten.utf8))
+        XCTAssertEqual(workspace.mdSaveCommand, pending1)
+
+        // Phase 2: the hard case — a same-size external rewrite with the
+        // modification date restored. Size is unchanged and the mtime is set
+        // back to the original (exact to the filesystem's second granularity),
+        // so any size/mtime-based check considers the file unchanged; only the
+        // content digest detects it, and the save must still be refused.
+        let sameSize = "# A2\n"
+        XCTAssertEqual(sameSize.utf8.count, original.utf8.count)
+        try Data(original.utf8).write(to: doc)
+        let mtime = try XCTUnwrap(
+            (try FileManager.default.attributesOfItem(atPath: doc.path))[.modificationDate] as? Date)
+        try Data(sameSize.utf8).write(to: doc)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: doc.path)
+        let after = try FileManager.default.attributesOfItem(atPath: doc.path)
+        XCTAssertEqual(after[.size] as? Int, original.utf8.count)
+        let afterMtime = try XCTUnwrap(after[.modificationDate] as? Date)
+        XCTAssertEqual(afterMtime.timeIntervalSince(mtime).magnitude, 0, accuracy: 1.0)
+        let pending2 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try Data(contentsOf: doc), Data(sameSize.utf8))
+        XCTAssertEqual(workspace.mdSaveCommand, pending2)
+
+        // Phase 3: the source file is deleted while editing. The save is refused
+        // before any write, so the file is not recreated, and the session is kept.
+        try FileManager.default.removeItem(at: doc)
+        let pending3 = driveSave()
+        assertRefused()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: doc.path))
+        XCTAssertEqual(workspace.mdSaveCommand, pending3)
+
+        // Phase 4: the source path is replaced by a symlink to a different
+        // in-root file. The save boundary check still passes, but the resolved
+        // path no longer matches the baseline's, so the save is refused and the
+        // symlinked-to file is not written.
+        let other = try write("other.md", "# other\n")
+        let otherBytes = try Data(contentsOf: other)
+        try FileManager.default.createSymbolicLink(at: doc, withDestinationURL: other)
+        let pending4 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try Data(contentsOf: other), otherBytes)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: doc.path), other.path)
+        XCTAssertEqual(workspace.mdSaveCommand, pending4)
+
+        // Phase 5: the source grows beyond the editor text limit. The bounded
+        // pre-save read cannot equal the editor's text, so the save is refused
+        // without reading (or writing) past the limit.
+        let oversizedSize = Workspace.editorTextLimit + 1
+        try FileManager.default.removeItem(at: doc)
+        try Data(repeating: 0x20, count: oversizedSize).write(to: doc)
+        let pending5 = driveSave()
+        assertRefused()
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: doc.path)[.size] as? Int,
+                       oversizedSize)
+        XCTAssertEqual(workspace.mdSaveCommand, pending5)
+    }
+
+    @MainActor
+    func testMDSaveRefusesOversizedText() async throws {
+        // P3 (mirrors the oversized branch of the forged-result security fix):
+        // text beyond the editor text limit is rejected BEFORE any write: the
+        // original file's bytes stay exactly as they were, a notice is shown,
+        // and the editing session is preserved so the user can retry.
+        let original = "# A\n"
+        let doc = try write("notes.md", original)
+        let originalBytes = try Data(contentsOf: doc)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        let payloadID = workspace.documentID?.payloadString
+        let versionBefore = workspace.renderVersion
+
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        let baseline = workspace.markdownEditBaseline
+        XCTAssertNotNil(baseline)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+
+        // A write seam that fails if any write is attempted: the rejection must
+        // happen before any write, so it must never be used.
+        let writer = FailingJSONWriter(error: DeterministicWriteError())
+        workspace.jsonWriter = writer
+        defer { workspace.jsonWriter = nil }
+
+        let oversized = String(repeating: "x", count: Workspace.editorTextLimit + 1)
+        XCTAssertEqual(oversized.utf8.count, Workspace.editorTextLimit + 1)
+        workspace.requestMDSave()
+        let pending = workspace.mdSaveCommand
+        XCTAssertNotNil(pending)
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: payloadID, ok: true, text: oversized)
+        XCTAssertEqual(workspace.jsonSaveNotice, "無法儲存：內容過大（\(Workspace.editorTextLimit + 1) 位元組），未儲存。")
+        XCTAssertEqual(writer.attempts, 0)
+        XCTAssertEqual(try Data(contentsOf: doc), originalBytes)
+        // The editing session is preserved (retry remains possible) and the
+        // pending save command is neither cleared nor re-emitted.
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        XCTAssertEqual(workspace.markdownEditBaseline, baseline)
+        XCTAssertEqual(workspace.mdSaveCommand, pending)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+    }
+
+    @MainActor
+    func testMDSaveWriteFailurePreservesOriginalBytesNoticeAndEditing() async throws {
+        // P3 (mirrors D3): a failed save write must leave the original file's
+        // bytes intact (no partial artifact), surface a save-failure notice,
+        // and retain the editing session — including its baseline — so the
+        // user can retry. The write failure is injected through the
+        // JSONWriting seam (reused by the markdown save path per plan §3).
+        let original = "# A\nbefore\n"
+        let attempted = "# A\nafter\n"
+        let doc = try write("notes.md", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertTrue(workspace.canEditMarkdown)
+        let payloadID = workspace.documentID?.payloadString
+        let versionBefore = workspace.renderVersion
+
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        let baseline = workspace.markdownEditBaseline
+        XCTAssertNotNil(baseline)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // Inject a writer that fails deterministically instead of performing
+        // the default atomic write.
+        let injected = FailingJSONWriter(error: DeterministicWriteError())
+        workspace.jsonWriter = injected
+
+        workspace.requestMDSave()
+        let pendingSave = workspace.mdSaveCommand
+        XCTAssertNotNil(pendingSave)
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: attempted)
+
+        // The write went through the seam exactly once, aimed at the exact
+        // resolved destination and bytes the real atomic write would have used.
+        XCTAssertEqual(injected.attempts, 1)
+        XCTAssertEqual(injected.data, Data(attempted.utf8))
+        XCTAssertEqual(injected.url, doc.resolvingSymlinksInPath())
+
+        // The original file's bytes are preserved exactly (no partial artifact).
+        XCTAssertEqual(try Data(contentsOf: doc), Data(original.utf8))
+
+        // A save-failure notice carrying the write error is shown.
+        XCTAssertEqual(workspace.jsonSaveNotice, "儲存失敗：test-write-failure")
+
+        // The failed save is not re-emitted as a new command.
+        XCTAssertEqual(workspace.mdSaveCommand, pendingSave)
+
+        // The editing session is retained (retry or cancel remains possible):
+        // still editing with its dirty state, the baseline kept for the next
+        // pre-save check, and no reload of the source.
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        XCTAssertEqual(workspace.markdownEditBaseline, baseline)
+        XCTAssertEqual(workspace.markdown, original)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertEqual(workspace.renderVersion, versionBefore)
+
+        // A retry with the fault cleared (seam unset → default atomic write)
+        // succeeds against the retained session.
+        workspace.jsonWriter = nil
+        workspace.requestMDSave()
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: workspace.documentID?.payloadString, ok: true, text: attempted)
+        XCTAssertEqual(try Data(contentsOf: doc), Data(attempted.utf8))
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 notes.md。")
+    }
+
+    @MainActor
+    func testMDSaveResultRequiresCurrentUnconsumedRequest() async throws {
+        // P3 (mirrors testSaveResultRequiresCurrentUnconsumedRequest): a save
+        // result reaching handleMDSaveResult is applied only when it matches
+        // the current pending request identity, document identity, and render
+        // version; stale, foreign, consumed, or cancelled requests are inert.
+        let doc = try write("notes.md", "# A\n")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        workspace.requestMDEditStart()
+        let docID = workspace.documentID?.payloadString
+        workspace.handleMDEditorState(documentID: docID, dirty: true)
+        workspace.requestMDSave()
+        let oldID = workspace.mdSaveCommand!.id.uuidString
+        workspace.requestMDSave()
+        let currentID = workspace.mdSaveCommand!.id.uuidString
+        workspace.handleMDSaveResult(requestID: oldID, documentID: docID, ok: true, text: "1")
+        workspace.handleMDSaveResult(requestID: currentID, documentID: "other", ok: true, text: "1")
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "# A\n")
+        workspace.handleMDSaveResult(requestID: currentID, documentID: docID, ok: false, text: nil)
+        workspace.handleMDSaveResult(requestID: currentID, documentID: docID, ok: true, text: "1")
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "# A\n")
+        workspace.requestMDSave()
+        let cancelledID = workspace.mdSaveCommand!.id.uuidString
+        workspace.requestMDEditCancel()
+        workspace.requestMDEditStart()
+        workspace.handleMDEditorState(documentID: docID, dirty: true)
+        workspace.handleMDSaveResult(requestID: cancelledID, documentID: docID, ok: true, text: "1")
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "# A\n")
+        workspace.requestMDSave()
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand!.id.uuidString, documentID: docID, ok: true, text: "1")
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "1")
+    }
+
+    @MainActor
+    func testSelectingAnotherFileDiscardsInprogressMDEdit() async throws {
+        // P2 (mirrors C12 + E2(a)): unsaved changes are discarded when the
+        // active document changes: selecting B while A is in edit mode resets
+        // the native editing state (editing/dirty false), loads B, and writes
+        // nothing — A's bytes on disk stay unchanged. The discard surfaces a
+        // transient notice, but only when the discarded edit had unsaved
+        // (dirty) changes; a pristine edit shows none.
+        let a = try write("a.md", "# A\n")
+        let b = try write("b.md", "# B\n")
+        let aBytes = try Data(contentsOf: a)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Pristine control: enter edit mode on A and switch to B with no
+        // unsaved changes — no discard notice fires.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        workspace.select(b)
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "b.md")
+        XCTAssertEqual(workspace.markdown, "# B\n")
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertNil(workspace.jsonSaveNotice)
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+
+        // Enter edit mode on A and simulate the web editor reporting a dirty
+        // draft, then switch to B.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: aID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        workspace.select(b)
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "b.md")
+        XCTAssertEqual(workspace.markdown, "# B\n")
+
+        // Native editing state fully reset.
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        // The dirty discard is surfaced, not silent.
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+    }
+
+    @MainActor
+    func testOpenFolderDiscardsInprogressMDEdit() async throws {
+        // P2 (mirrors C13(a)): opening another folder while a file is in
+        // markdown edit mode with a dirty draft abandons the edit: the native
+        // editing state resets, the new folder's content loads, and nothing is
+        // written — the previous file's bytes on disk stay unchanged.
+        let a = try write("a.md", "# A\n")
+        let aBytes = try Data(contentsOf: a)
+        let note = try write("other/note.md", "note")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Enter edit mode on A and simulate the web editor reporting a dirty
+        // draft.
+        workspace.select(a)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: aID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // Open another folder: the in-progress edit on A is discarded and the
+        // new folder's file loads.
+        workspace.open(folder: root.appendingPathComponent("other"))
+        try await waitForScan(workspace)
+        XCTAssertEqual(workspace.rootURL?.lastPathComponent, "other")
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "note.md")
+        XCTAssertEqual(workspace.markdown, "note")
+
+        // Native editing state fully reset.
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        // The dirty discard is surfaced, and the notice survives the whole
+        // switch — it is still present after the post-scan auto-selection of
+        // the new folder's file.
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+    }
+
+    @MainActor
+    func testSubmitPastedJSONDiscardsInprogressMDEdit() async throws {
+        // P2 (mirrors C13(b)): submitting a new pasted JSON document while a
+        // file is in markdown edit mode with a dirty draft abandons the edit:
+        // the native editing state resets, the pasted document becomes the
+        // active one (fresh identity, in-memory only), and nothing is written.
+        let a = try write("a.md", "# A\n")
+        let aBytes = try Data(contentsOf: a)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // Enter edit mode on A and simulate the web editor reporting a dirty
+        // draft.
+        workspace.select(a)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: aID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // Submit a new pasted document: the in-progress edit on A is discarded.
+        workspace.submitPastedJSON("{\"p\":1}")
+
+        // Native editing state fully reset; the dirty discard is surfaced.
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
+
+        // The pasted document is now the active one, served from memory under a
+        // fresh identity, without touching the file selection or recents.
+        XCTAssertTrue(workspace.isPastedSelected)
+        XCTAssertNil(workspace.selection)
+        XCTAssertEqual(workspace.documentKind, .json)
+        XCTAssertEqual(workspace.markdown, "{\"p\":1}")
+        switch workspace.documentID {
+        case .pasted: break
+        default: XCTFail("Expected the pasted document identity")
+        }
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+    }
+
+    @MainActor
+    func testSelectPastedJSONDiscardsInprogressMDEdit() async throws {
+        // P2 (mirrors C13(c)): re-selecting the window's most recent pasted
+        // document while a file is in markdown edit mode with a dirty draft
+        // abandons the edit: the native editing state resets, the pasted
+        // document becomes active again (keeping its identity), and nothing is
+        // written.
+        let a = try write("a.md", "# A\n")
+        let aBytes = try Data(contentsOf: a)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+
+        // A pasted document exists in this window first, so re-selecting it is
+        // valid.
+        workspace.submitPastedJSON("{\"p\":1}")
+        let pasteID = workspace.documentID
+        XCTAssertNotNil(pasteID)
+
+        // Switch back to A and enter edit mode with a dirty draft.
+        workspace.select(a)
+        XCTAssertFalse(workspace.isPastedSelected)
+        let aID = workspace.documentID?.payloadString
+        XCTAssertNotNil(aID)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: aID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+
+        // Re-select the pasted document: the in-progress edit on A is discarded.
+        workspace.selectPastedJSON()
+
+        // Native editing state fully reset; the dirty discard is surfaced.
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertFalse(workspace.markdownEditDirty)
+        XCTAssertEqual(workspace.jsonSaveNotice, "有未儲存變更已丟棄。")
+
+        // The pasted document is active again with its original identity kept.
+        XCTAssertTrue(workspace.isPastedSelected)
+        XCTAssertNil(workspace.selection)
+        XCTAssertEqual(workspace.documentID, pasteID)
+        XCTAssertEqual(workspace.markdown, "{\"p\":1}")
+
+        // Nothing was written: A's bytes on disk are unchanged.
+        XCTAssertEqual(try Data(contentsOf: a), aBytes)
+    }
+
+    @MainActor
+    func testFileSystemEventDoesNotReloadDuringMDEditing() async throws {
+        // P2 (mirrors C14): while the selected file is in markdown edit mode,
+        // a folder-watch event for that file must not reload its content: the
+        // in-memory markdown stays the editor baseline (what was on disk when
+        // editing started), so an external write cannot clobber the baseline
+        // the editor compares against. The debounced tree rescan still runs
+        // while editing so the sidebar stays fresh.
+        let original = "# A\n"
+        let doc = try write("notes.md", original)
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(doc)
+        XCTAssertEqual(workspace.documentKind, .markdown)
+        XCTAssertEqual(workspace.markdown, original)
+
+        // Control (not editing): the same event path reloads the selected file,
+        // proving the event path exercised below is real and not vacuous.
+        let firstExternal = "# A\nexternal-1\n"
+        try Data(firstExternal.utf8).write(to: doc)
+        let controlVersion = workspace.renderVersion
+        workspace.handleFileSystemEvents([doc.path])
+        XCTAssertEqual(workspace.markdown, firstExternal)
+        XCTAssertGreaterThan(workspace.renderVersion, controlVersion)
+
+        // Enter edit mode; the reloaded content is now the editor baseline.
+        let payloadID = workspace.documentID?.payloadString
+        XCTAssertNotNil(payloadID)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        let baseline = workspace.markdown
+        let versionAtEditStart = workspace.renderVersion
+
+        // An external actor rewrites the file while editing.
+        let secondExternal = "# A\nexternal-2\n"
+        try Data(secondExternal.utf8).write(to: doc)
+        XCTAssertEqual(try Data(contentsOf: doc), Data(secondExternal.utf8))
+
+        // The folder-watch event fires for the selected file — the exact entry
+        // point FolderWatcher's FSEvents callback uses. While editing, the
+        // content must not be reloaded.
+        workspace.handleFileSystemEvents([doc.path])
+
+        // Baseline markdown intact: not replaced by the external content, no
+        // reload happened (renderVersion unchanged), no load error, and the
+        // editing session is unchanged.
+        XCTAssertEqual(workspace.markdown, baseline)
+        XCTAssertEqual(workspace.renderVersion, versionAtEditStart)
+        XCTAssertNil(workspace.loadError)
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        // The external write is real and stays on disk.
+        XCTAssertEqual(try Data(contentsOf: doc), Data(secondExternal.utf8))
+
+        // The tree rescan path still runs while editing (the sidebar stays
+        // fresh): a file created during editing appears after the debounced
+        // rescan. The rescan must not end the edit or reload the baseline.
+        _ = try write("new-during-edit.md", "fresh")
+        for _ in 0..<150 {
+            if workspace.allFiles.contains(where: { $0.lastPathComponent == "new-during-edit.md" }) { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(workspace.allFiles.contains(where: { $0.lastPathComponent == "new-during-edit.md" }))
+        XCTAssertEqual(workspace.selection?.lastPathComponent, "notes.md")
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertTrue(workspace.markdownEditDirty)
+        XCTAssertEqual(workspace.markdown, baseline)
+    }
+
+    @MainActor
+    func testEOLNormalizationPureFunction() throws {
+        // P4: normalizeEOL is a pure function: it converts every newline in
+        // the text to the target style, replacing the longer sequence first so
+        // a CRLF→CRLF pass is a byte-for-byte no-op and an LF→CRLF pass does
+        // not double-convert. Lone CR (neither \r\n nor \n) is out of scope
+        // and stays untouched.
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\nb\n".utf8), to: "\n"), Data("a\nb\n".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\r\nb\r\n".utf8), to: "\n"), Data("a\nb\n".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\nb".utf8), to: "\r\n"), Data("a\r\nb".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\r\nb".utf8), to: "\r\n"), Data("a\r\nb".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\r\nb\nc".utf8), to: "\r\n"), Data("a\r\nb\r\nc".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\r\nb\nc".utf8), to: "\n"), Data("a\nb\nc".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\rb".utf8), to: "\r\n"), Data("a\rb".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data("a\rb".utf8), to: "\n"), Data("a\rb".utf8))
+        XCTAssertEqual(Workspace.normalizeEOL(Data(), to: "\r\n"), Data())
+    }
+
+    @MainActor
+    func testMDSaveNormalizesEOLToDominantStyle() async throws {
+        // P4 (integration): the edited text is normalized to the file's
+        // dominant EOL before the write — a CRLF file whose edit introduced
+        // LF line endings is written back CRLF; an LF file stays LF.
+        let crlfDoc = try write("crlf.md", "line1\r\nline2\r\n")
+        let workspace = Workspace()
+        workspace.open(folder: root)
+        try await waitForScan(workspace)
+        workspace.select(crlfDoc)
+        XCTAssertEqual(workspace.markdown, "line1\r\nline2\r\n")
+        XCTAssertTrue(workspace.canEditMarkdown)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertEqual(workspace.markdownEOL, "\r\n")
+        let payloadID = workspace.documentID?.payloadString
+        workspace.handleMDEditorState(documentID: payloadID, dirty: true)
+        workspace.requestMDSave()
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: payloadID, ok: true, text: "line1\nline2\n")
+        XCTAssertEqual(try Data(contentsOf: crlfDoc), Data("line1\r\nline2\r\n".utf8))
+        XCTAssertFalse(workspace.markdownEditing)
+        XCTAssertEqual(workspace.jsonSaveNotice, "已儲存 crlf.md。")
+
+        // LF file: stays LF.
+        let lfDoc = try write("lf.md", "line1\nline2\n")
+        workspace.select(lfDoc)
+        workspace.requestMDEditStart()
+        XCTAssertTrue(workspace.markdownEditing)
+        XCTAssertEqual(workspace.markdownEOL, "\n")
+        let lfID = workspace.documentID?.payloadString
+        workspace.handleMDEditorState(documentID: lfID, dirty: true)
+        workspace.requestMDSave()
+        workspace.handleMDSaveResult(requestID: workspace.mdSaveCommand?.id.uuidString, documentID: lfID, ok: true, text: "line1\nline2\n")
+        XCTAssertEqual(try Data(contentsOf: lfDoc), Data("line1\nline2\n".utf8))
+        XCTAssertFalse(workspace.markdownEditing)
+    }
+
 }
 
 /// A deterministic error with a locale-independent message, so the save-failure
